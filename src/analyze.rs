@@ -43,6 +43,44 @@ pub struct Analysis {
     pub year: Option<u16>,
     #[serde(default)]
     pub genre: String,
+    /// 0..1: how clearly one tempo stands out.
+    #[serde(default)]
+    pub bpm_conf: Option<f32>,
+    /// Half or double time when it fits almost as well.
+    #[serde(default)]
+    pub bpm_alt: Option<f32>,
+    /// 0..1: how clearly one key stands out.
+    #[serde(default)]
+    pub key_conf: Option<f32>,
+    /// The runner-up key (tonic, minor) when it is close.
+    #[serde(default)]
+    pub key_alt: Option<(u8, bool)>,
+    /// Advanced analysis was run (loudness / spectrum below).
+    #[serde(default)]
+    pub advanced: bool,
+    /// Integrated loudness, LUFS.
+    #[serde(default)]
+    pub lufs: Option<f32>,
+    /// True peak, dBTP.
+    #[serde(default)]
+    pub true_peak: Option<f32>,
+    /// Highest frequency with real content, Hz.
+    #[serde(default)]
+    pub cutoff_hz: Option<f32>,
+    /// The spectrum ends in a brick wall, as lossy encoders leave it.
+    #[serde(default)]
+    pub cutoff_sharp: bool,
+}
+
+impl Analysis {
+    /// Lossless or hi-res file whose spectrum stops like a lossy encode's.
+    pub fn looks_upscaled(&self) -> bool {
+        let lossless = matches!(self.tier.as_str(), "Lossless" | "Hi-Res");
+        match (lossless, self.cutoff_hz) {
+            (true, Some(c)) => self.cutoff_sharp && c < 20_000.0,
+            _ => false,
+        }
+    }
 }
 
 struct Decoded {
@@ -51,15 +89,90 @@ struct Decoded {
     duration: f32,
     quality: String,
     tier: &'static str,
+    lufs: Option<f32>,
+    true_peak: Option<f32>,
+    cutoff: Option<(f32, bool)>,
 }
 
-pub fn analyze(path: &Path) -> Result<Analysis, String> {
+/// Average spectrum of short blocks taken every couple of seconds, at the file's own rate.
+struct SpectrumProbe {
+    block: Vec<f32>,
+    acc: Vec<f64>,
+    blocks: usize,
+    every: u64,
+    since: u64,
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+}
+
+impl SpectrumProbe {
+    const N: usize = 4096;
+
+    fn new(rate: u32) -> Self {
+        Self {
+            block: Vec::with_capacity(Self::N),
+            acc: vec![0.0; Self::N / 2],
+            blocks: 0,
+            every: (rate as u64 * 2).max(Self::N as u64),
+            since: 0,
+            fft: FftPlanner::<f32>::new().plan_fft_forward(Self::N),
+        }
+    }
+
+    fn push(&mut self, s: f32) {
+        if self.block.len() < Self::N && self.since >= self.every {
+            self.block.push(s);
+            if self.block.len() == Self::N {
+                let w = hann(Self::N);
+                let mut buf: Vec<Complex<f32>> = self.block.iter().zip(&w).map(|(x, w)| Complex::new(x * w, 0.0)).collect();
+                self.fft.process(&mut buf);
+                for (a, c) in self.acc.iter_mut().zip(&buf) {
+                    *a += c.norm_sqr() as f64;
+                }
+                self.blocks += 1;
+                self.block.clear();
+                self.since = 0;
+            }
+            return;
+        }
+        self.since += 1;
+    }
+
+    /// (cutoff Hz, sharp) — where the spectrum falls 60 dB under the 1–4 kHz level, and whether
+    /// it drops off a cliff there.
+    fn cutoff(&self, rate: u32) -> Option<(f32, bool)> {
+        if self.blocks < 3 {
+            return None;
+        }
+        let bin_hz = rate as f32 / Self::N as f32;
+        let db: Vec<f32> = self.acc.iter().map(|p| (10.0 * ((p / self.blocks as f64) + 1e-20).log10()) as f32).collect();
+        let smooth: Vec<f32> = (0..db.len())
+            .map(|k| {
+                let (a, b) = (k.saturating_sub(4), (k + 5).min(db.len()));
+                db[a..b].iter().sum::<f32>() / (b - a) as f32
+            })
+            .collect();
+        let band = |lo: f32, hi: f32| ((lo / bin_hz) as usize, ((hi / bin_hz) as usize).min(smooth.len() - 1));
+        let (a, b) = band(1000.0, 4000.0);
+        let reference = smooth[a..=b].iter().sum::<f32>() / (b - a + 1) as f32;
+        let floor = reference - 60.0;
+        let top = smooth.len() - 6;
+        let k = (1..top).rev().find(|&k| smooth[k] > floor)?;
+        // A lossy low-pass falls tens of dB within a few hundred Hz.
+        let span = (600.0 / bin_hz).ceil() as usize;
+        let after = smooth.get(k + span).copied().unwrap_or(smooth[top]);
+        let sharp = k + span < top && smooth[k.saturating_sub(span)] - after > 30.0;
+        Some((k as f32 * bin_hz, sharp))
+    }
+}
+
+/// advanced adds loudness and the spectrum check.
+pub fn analyze_with(path: &Path, advanced: bool) -> Result<Analysis, String> {
     let container = probe_container(path);
     let alac_bits = match &container {
         Some(Container::Mp4(m)) => m.alac_bits,
         _ => None,
     };
-    let mut d = match decode_mono(path, alac_bits) {
+    let mut d = match decode_mono(path, alac_bits, advanced) {
         Ok(d) => d,
         // Codecs Symphonia can't decode (E-AC-3 / Atmos, AC-4, TrueHD, ...) go through ffmpeg.
         Err(e) => decode_ffmpeg(path, container.as_ref()).map_err(|fe| format!("{e}; {fe}"))?,
@@ -74,10 +187,19 @@ pub fn analyze(path: &Path) -> Result<Analysis, String> {
     if (d.x.len() as f32) < d.sr * 3.0 {
         return Err("audio too short (need at least 3 s)".into());
     }
-    let bpm = detect_bpm(&d.x, d.sr);
-    let (tonic, minor) = detect_key(&d.x, d.sr);
+    let (bpm, bpm_conf, bpm_alt) = detect_bpm(&d.x, d.sr);
+    let (tonic, minor, key_conf, key_alt) = detect_key(&d.x, d.sr);
     let m = read_meta(path);
     Ok(Analysis {
+        bpm_conf: Some(bpm_conf),
+        bpm_alt,
+        key_conf: Some(key_conf),
+        key_alt,
+        advanced,
+        lufs: d.lufs,
+        true_peak: d.true_peak,
+        cutoff_hz: d.cutoff.map(|c| c.0),
+        cutoff_sharp: d.cutoff.is_some_and(|c| c.1),
         bpm,
         tonic,
         minor,
@@ -611,7 +733,7 @@ fn decode_ffmpeg(path: &Path, container: Option<&Container>) -> Result<Decoded, 
         }
         _ => "decoded via ffmpeg".into(),
     };
-    Ok(Decoded { x, sr: RATE as f32, duration, quality, tier: "Lossy" })
+    Ok(Decoded { x, sr: RATE as f32, duration, quality, tier: "Lossy", lufs: None, true_peak: None, cutoff: None })
 }
 
 /// Decodes the first audio track to mono, box-decimated to roughly 11 kHz.
@@ -629,7 +751,7 @@ pub fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-fn decode_mono(path: &Path, bits_hint: Option<u32>) -> Result<Decoded, String> {
+fn decode_mono(path: &Path, bits_hint: Option<u32>, advanced: bool) -> Result<Decoded, String> {
     let src = open_uncached(path).map_err(|e| format!("open failed: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
 
@@ -660,6 +782,9 @@ fn decode_mono(path: &Path, bits_hint: Option<u32>) -> Result<Decoded, String> {
 
     let mut out: Vec<f32> = Vec::new();
     let mut buf: Vec<f32> = Vec::new();
+    let mut loud: Option<ebur128::EbuR128> = None;
+    let mut probe: Option<SpectrumProbe> = None;
+    let mut stereo: Vec<f32> = Vec::new();
     let mut rate = 0u32;
     let mut factor = 1usize;
     let (mut acc, mut n_acc) = (0.0f32, 0usize);
@@ -695,10 +820,28 @@ fn decode_mono(path: &Path, bits_hint: Option<u32>) -> Result<Decoded, String> {
             channels = ch;
             rate = decoded.spec().rate();
             factor = ((rate as f32 / 11025.0).round() as usize).max(1);
+            if advanced {
+                // Loudness of the front pair (a mix's L/R; for Atmos masters the bed's).
+                loud = ebur128::EbuR128::new(ch.min(2) as u32, rate, ebur128::Mode::I | ebur128::Mode::TRUE_PEAK).ok();
+                probe = Some(SpectrumProbe::new(rate));
+            }
         }
         decoded.copy_to_vec_interleaved(&mut buf);
+        if let Some(l) = loud.as_mut() {
+            if ch <= 2 {
+                let _ = l.add_frames_f32(&buf);
+            } else {
+                stereo.clear();
+                stereo.extend(buf.chunks_exact(ch).flat_map(|f| [f[0], f[1]]));
+                let _ = l.add_frames_f32(&stereo);
+            }
+        }
         for frame in buf.chunks_exact(ch) {
-            acc += frame.iter().sum::<f32>() / ch as f32;
+            let mono = frame.iter().sum::<f32>() / ch as f32;
+            if let Some(p) = probe.as_mut() {
+                p.push(mono);
+            }
+            acc += mono;
             n_acc += 1;
             if n_acc == factor {
                 out.push(acc / factor as f32);
@@ -736,7 +879,14 @@ fn decode_mono(path: &Path, bits_hint: Option<u32>) -> Result<Decoded, String> {
         "Lossless"
     };
 
-    Ok(Decoded { x: out, sr: rate as f32 / factor as f32, duration, quality: parts.join(" · "), tier })
+    let lufs = loud.as_ref().and_then(|l| l.loudness_global().ok()).filter(|v| v.is_finite()).map(|v| v as f32);
+    let true_peak = loud.as_ref().and_then(|l| {
+        let n = if channels >= 2 { 2 } else { 1 };
+        (0..n).filter_map(|c| l.true_peak(c).ok()).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
+    });
+    let true_peak = true_peak.filter(|v| *v > 0.0).map(|v| (20.0 * v.log10()) as f32);
+    let cutoff = probe.as_ref().and_then(|p| p.cutoff(rate));
+    Ok(Decoded { x: out, sr: rate as f32 / factor as f32, duration, quality: parts.join(" · "), tier, lufs, true_peak, cutoff })
 }
 
 fn hann(n: usize) -> Vec<f32> {
@@ -765,7 +915,8 @@ fn stft(x: &[f32], win: usize, hop: usize, mut f: impl FnMut(&[f32])) {
     }
 }
 
-fn detect_bpm(x: &[f32], sr: f32) -> f32 {
+/// (bpm, confidence 0..1, half/double alternative if it fits almost as well)
+fn detect_bpm(x: &[f32], sr: f32) -> (f32, f32, Option<f32>) {
     const WIN: usize = 512;
     const HOP: usize = 128;
     let fps = sr / HOP as f32;
@@ -784,7 +935,7 @@ fn detect_bpm(x: &[f32], sr: f32) -> f32 {
     });
     let n = env.len();
     if n < 16 {
-        return 0.0;
+        return (0.0, 0.0, None);
     }
 
     // Subtract a local average (~0.8 s), half-wave rectify, remove the mean.
@@ -838,15 +989,21 @@ fn detect_bpm(x: &[f32], sr: f32) -> f32 {
 
     // Coarse search with a log-normal tempo prior to settle half/double tempo.
     let mut best = (f32::MIN, 120.0f32);
+    let mut coarse: Vec<(f32, f32)> = Vec::with_capacity(1400);
     let mut bpm = 60.0f32;
     while bpm <= 200.0 {
         let prior = (-0.5 * (bpm / 135.0).log2().powi(2)).exp();
         let s = comb(bpm, 4).1 * prior;
+        coarse.push((bpm, s));
         if s > best.0 {
             best = (s, bpm);
         }
         bpm += 0.1;
     }
+    // Confidence: how far the winner stands above the best tempo that isn't it, half or double it.
+    let related = |b: f32| [1.0f32, 0.5, 2.0, 1.5, 2.0 / 3.0].iter().any(|r| ((b / (best.1 * r)) - 1.0).abs() < 0.03);
+    let second = coarse.iter().filter(|(b, _)| !related(*b)).map(|(_, s)| *s).fold(0.0f32, f32::max);
+    let conf = if best.0 > 0.0 { (1.0 - second.max(0.0) / best.0).clamp(0.0, 1.0) } else { 0.0 };
 
     // Fine search around the winner using more multiples (longer lags = finer resolution).
     let mut fine = (f32::MIN, best.1);
@@ -858,7 +1015,16 @@ fn detect_bpm(x: &[f32], sr: f32) -> f32 {
         }
         bpm += 0.01;
     }
-    fine.1
+    let chosen = fine.1;
+    let here = comb(chosen, 16).0;
+    let alt = [chosen / 2.0, chosen * 2.0]
+        .into_iter()
+        .filter(|b| (55.0..=220.0).contains(b))
+        .map(|b| (b, comb(b, 16).0))
+        .filter(|(_, s)| here > 0.0 && *s >= 0.8 * here)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(b, _)| b);
+    (chosen, conf, alt)
 }
 
 const MAJOR: [f32; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
@@ -878,8 +1044,8 @@ fn pearson(a: &[f32; 12], b: &[f32; 12]) -> f32 {
     num / (da * db).sqrt().max(1e-12)
 }
 
-/// Returns (tonic pitch class, is minor).
-fn detect_key(x: &[f32], sr: f32) -> (u8, bool) {
+/// Returns (tonic pitch class, is minor, confidence 0..1, close runner-up).
+fn detect_key(x: &[f32], sr: f32) -> (u8, bool, f32, Option<(u8, bool)>) {
     const WIN: usize = 8192;
     let win = if x.len() >= WIN { WIN } else { x.len().next_power_of_two() / 2 };
     let bin_hz = sr / win as f32;
@@ -911,20 +1077,22 @@ fn detect_key(x: &[f32], sr: f32) -> (u8, bool) {
         }
     });
 
-    let mut best = (f32::MIN, 0usize, false);
+    let mut scores: Vec<(f32, usize, bool)> = Vec::with_capacity(24);
     for tonic in 0..12 {
         for (profile, minor) in [(&MAJOR, false), (&MINOR, true)] {
             let mut rotated = [0.0f32; 12];
             for i in 0..12 {
                 rotated[(i + tonic) % 12] = profile[i];
             }
-            let r = pearson(&chroma, &rotated);
-            if r > best.0 {
-                best = (r, tonic, minor);
-            }
+            scores.push((pearson(&chroma, &rotated), tonic, minor));
         }
     }
-    (best.1 as u8, best.2)
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (best, second) = (scores[0], scores[1]);
+    let gap = best.0 - second.0;
+    let conf = (gap / 0.12).clamp(0.0, 1.0);
+    let alt = (gap < 0.04).then_some((second.1 as u8, second.2));
+    (best.1 as u8, best.2, conf, alt)
 }
 
 #[cfg(test)]

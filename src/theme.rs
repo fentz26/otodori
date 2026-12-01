@@ -34,9 +34,9 @@ pub fn pal(dark: bool) -> Pal {
             raised: Color32::from_rgb(0x1c, 0x1c, 0x1d),
             border: Color32::from_rgb(0x28, 0x28, 0x29),
             hair: Color32::from_white_alpha(14),
-            text: Color32::from_rgb(0xec, 0xec, 0xec),
-            muted: Color32::from_rgb(0xa8, 0xa8, 0xa8),
-            faint: Color32::from_rgb(0x6c, 0x6c, 0x6c),
+            text: Color32::from_rgb(0xdc, 0xdc, 0xdc),
+            muted: Color32::from_rgb(0x9a, 0x9a, 0x9a),
+            faint: Color32::from_rgb(0x66, 0x66, 0x66),
             hover: Color32::from_white_alpha(10),
             selected: Color32::from_white_alpha(22),
             well: Color32::from_white_alpha(5),
@@ -99,11 +99,29 @@ pub fn star_color(p: &Pal) -> Color32 {
 }
 
 fn style(s: &mut Style, p: &Pal) {
+    use egui::{FontFamily, FontId, TextStyle};
     s.interaction.selectable_labels = false;
     s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    s.spacing.button_padding = egui::vec2(9.0, 3.0);
+    s.spacing.button_padding = egui::vec2(10.0, 3.0);
     s.spacing.interact_size.y = 22.0;
     s.spacing.menu_margin = egui::Margin::same(6);
+    // Type scale: body 13, small/meta 11, headings 15 (Inter).
+    s.text_styles = [
+        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(15.0, FontFamily::Name("medium".into()))),
+        (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
+    ]
+    .into();
+    // Scroll bars stay out of sight until the pointer reaches them.
+    let mut sc = egui::style::ScrollStyle::floating();
+    sc.dormant_background_opacity = 0.0;
+    sc.dormant_handle_opacity = 0.0;
+    sc.active_background_opacity = 0.0;
+    sc.active_handle_opacity = 0.0;
+    sc.floating_width = 6.0;
+    s.spacing.scroll = sc;
 
     let v = &mut s.visuals;
     v.dark_mode = p.dark;
@@ -152,8 +170,28 @@ fn style(s: &mut Style, p: &Pal) {
     }
 }
 
+/// Inter for the interface (OFL; see assets/fonts/OFL.txt), with the system fonts behind it for
+/// scripts Inter doesn't cover.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    use std::sync::Arc;
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
+    fonts.font_data.insert("inter-medium".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Medium.ttf"))));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
+    let mut medium = vec!["inter-medium".to_string()];
+    medium.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name("medium".into()), medium);
+    ctx.set_fonts(fonts);
+}
+
+pub fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
 /// Installs the dark and light styles; egui switches between them with the theme setting.
 pub fn install(ctx: &egui::Context) {
+    install_fonts(ctx);
     ctx.style_mut_of(Theme::Dark, |s| style(s, &pal(true)));
     ctx.style_mut_of(Theme::Light, |s| style(s, &pal(false)));
 }

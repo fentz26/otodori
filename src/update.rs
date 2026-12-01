@@ -16,6 +16,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Release {
     pub version: String,
     pub notes: String,
+    #[allow(dead_code)]
     pub page: String,
     /// (download url, size in bytes) of this platform's executable.
     pub asset: Option<(String, u64)>,

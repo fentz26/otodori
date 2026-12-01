@@ -24,6 +24,12 @@ sys-locale = "0.3"
 unicode-normalization = "0.1.26"
 ureq = { version = "3.5", features = ["json"] }
 
+raw-window-handle = "0.6"
+ebur128 = "0.1.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSWindow", "NSButton", "NSControl", "NSResponder"] }
+
 [profile.dev]
 opt-level = 2
 

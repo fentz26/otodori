@@ -200,6 +200,24 @@ fn channel_count(s: &str) -> f32 {
     }
 }
 
+/// Shows or hides the macOS window buttons (close, minimise, zoom).
+#[cfg(target_os = "macos")]
+fn set_window_buttons_hidden(frame: &eframe::Frame, hidden: bool) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    if let Some(window) = view.window() {
+        for b in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(button) = window.standardWindowButton(b) {
+                button.setHidden(hidden);
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     // CLI mode: otodori <file>... prints results and exits; otodori --gui <file>... opens the window with them.
     let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -209,6 +227,8 @@ fn main() -> eframe::Result {
     if args.first().is_some_and(|a| a.as_os_str() == "--gui") {
         args.remove(0);
     }
+    let advanced_cli = args.iter().any(|a| a.as_os_str() == "--advanced");
+    args.retain(|a| a.as_os_str() != "--advanced");
     if !gui && !args.is_empty() {
         // Release builds on Windows have no console of their own: print into the one we were started from.
         #[cfg(windows)]
@@ -221,7 +241,25 @@ fn main() -> eframe::Result {
             }
         }
         for path in collect(&args) {
-            match analyze::analyze(&path) {
+            match analyze::analyze_with(&path, advanced_cli) {
+                Ok(a) if advanced_cli => {
+                    let (n, l) = camelot(a.tonic, a.minor);
+                    println!(
+                        "{:>6.1} BPM (conf {:.2}{})  {} {n}{l} (conf {:.2}{})  {}  LUFS {}  TP {}  spectrum {}{}  {}",
+                        a.bpm,
+                        a.bpm_conf.unwrap_or(0.0),
+                        a.bpm_alt.map(|b| format!(", alt {b:.1}")).unwrap_or_default(),
+                        analyze::key_name(a.tonic, a.minor),
+                        a.key_conf.unwrap_or(0.0),
+                        a.key_alt.map(|(t, m)| format!(", alt {}", analyze::key_name(t, m))).unwrap_or_default(),
+                        a.tier,
+                        a.lufs.map(|v| format!("{v:.1}")).unwrap_or("-".into()),
+                        a.true_peak.map(|v| format!("{v:.1}")).unwrap_or("-".into()),
+                        a.cutoff_hz.map(|c| format!("{:.1} kHz", c / 1000.0)).unwrap_or("-".into()),
+                        if a.looks_upscaled() { " UPSCALED?" } else if a.cutoff_sharp { " (sharp)" } else { "" },
+                        path.display()
+                    )
+                }
                 Ok(a) => {
                     let (n, l) = camelot(a.tonic, a.minor);
                     println!(
@@ -242,24 +280,34 @@ fn main() -> eframe::Result {
     }
 
     migrate_config_dir();
-    // The window opens as the borderless startup card and becomes the main window once loaded.
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size(SPLASH_SIZE)
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_icon(Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()))
-            .with_drag_and_drop(true),
-        centered: true,
-        ..Default::default()
-    };
+    // The window opens as the startup card (no window buttons) and becomes the main window once loaded.
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size(SPLASH_SIZE)
+        .with_resizable(false)
+        .with_icon(Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()))
+        .with_drag_and_drop(true);
+    // macOS keeps its frame throughout (turning it off and on again would lose the content-under-
+    // the-title-bar mode the tab strip needs); only the window buttons are hidden for the card.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false)
+        .with_titlebar_buttons_shown(false);
+    #[cfg(not(target_os = "macos"))]
+    let viewport = viewport.with_decorations(false);
+    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc.egui_ctx.clone());
             app.show_settings = open_settings;
+            // For screenshots of a given settings page.
+            if let Some(n) = std::env::var("OTODORI_SETTINGS_SECTION").ok().and_then(|v| v.parse().ok()) {
+                app.settings_section = n;
+            }
             if !args.is_empty() {
                 app.handle_drop(args);
             }
@@ -575,6 +623,10 @@ struct Settings {
     /// None = neutral (no colour accent).
     accent: Option<[u8; 3]>,
     inspector_open: bool,
+    /// Bumped when the default columns change, to apply them once.
+    columns_version: u32,
+    /// Loudness, true peak, lossless check and confidence.
+    advanced: bool,
     auto_check_updates: bool,
     auto_install_updates: bool,
     /// Unix seconds of the last automatic update check.
@@ -597,6 +649,8 @@ impl Default for Settings {
             window_size: None,
             accent: None,
             inspector_open: false,
+            columns_version: 0,
+            advanced: false,
             auto_check_updates: true,
             auto_install_updates: true,
             last_update_check: 0,
@@ -641,6 +695,12 @@ impl Settings {
                     }
                 }
             }
+        }
+        // Columns redesigned (2026-12): back to the essentials once; the rest live in the details panel.
+        if s.columns_version < 2 {
+            s.columns = COLS.iter().filter(|c| !c.2.is_empty() && c.3).map(|c| c.2.to_string()).collect();
+            s.known_columns = COLS.iter().filter(|c| !c.2.is_empty()).map(|c| c.2.to_string()).collect();
+            s.columns_version = 2;
         }
         s.zoom = s.zoom.clamp(0.6, 2.0);
         s
@@ -728,37 +788,48 @@ enum Col {
     Folder,
     Modified,
     Path,
+    Lufs,
+    Peak,
+    Spectrum,
 }
 
 /// (column, header, config id, shown by default, initial width). Shift / KeyAt only exist while matching.
-const COLS: [(Col, &str, &str, bool, f32); 26] = [
-    (Col::Star, "★", "star", true, 26.0),
-    (Col::Bpm, "BPM", "bpm", true, 58.0),
-    (Col::Key, "Key", "key", true, 50.0),
-    (Col::Camelot, "Camelot", "camelot", true, 64.0),
-    (Col::Shift, "Tempo Δ", "", true, 86.0),
-    (Col::KeyAt, "Key after", "", true, 120.0),
-    (Col::Length, "Length", "length", true, 54.0),
-    (Col::Rating, "Rating", "rating", true, 84.0),
-    (Col::Quality, "Quality", "quality", true, 96.0),
-    (Col::Format, "Format", "format", true, 280.0),
-    (Col::Title, "Title", "title", true, 230.0),
-    (Col::Artist, "Artist", "artist", true, 160.0),
+const COLS: [(Col, &str, &str, bool, f32); 29] = [
+    (Col::Title, "Title", "title", true, 280.0),
+    (Col::Artist, "Artist", "artist", true, 180.0),
+    (Col::Bpm, "BPM", "bpm", true, 64.0),
+    (Col::Key, "Key", "key", true, 52.0),
+    (Col::Camelot, "Camelot", "camelot", true, 70.0),
+    (Col::Shift, "Tempo Δ", "", true, 80.0),
+    (Col::KeyAt, "Key after", "", true, 110.0),
+    (Col::Length, "Length", "length", true, 60.0),
+    (Col::Quality, "Quality", "quality", true, 120.0),
+    (Col::Star, "★", "star", false, 26.0),
+    (Col::Rating, "Rating", "rating", false, 84.0),
+    (Col::Tags, "Tags", "tags", false, 180.0),
     (Col::Album, "Album", "album", false, 160.0),
-    (Col::Tags, "Tags", "tags", true, 180.0),
-    (Col::File, "File", "file", false, 240.0),
-    (Col::Size, "Size", "size", true, 76.0),
-    (Col::Codec, "Codec", "codec", false, 90.0),
-    (Col::Rate, "Sample rate", "rate", false, 84.0),
-    (Col::Bits, "Bit depth", "bits", false, 66.0),
-    (Col::Channels, "Channels", "channels", false, 120.0),
-    (Col::Bitrate, "Bitrate", "bitrate", false, 86.0),
-    (Col::Year, "Year", "year", false, 48.0),
     (Col::Genre, "Genre", "genre", false, 120.0),
+    (Col::Year, "Year", "year", false, 52.0),
+    (Col::Format, "Format", "format", false, 280.0),
+    (Col::Codec, "Codec", "codec", false, 90.0),
+    (Col::Rate, "Sample rate", "rate", false, 90.0),
+    (Col::Bits, "Bit depth", "bits", false, 70.0),
+    (Col::Channels, "Channels", "channels", false, 120.0),
+    (Col::Bitrate, "Bitrate", "bitrate", false, 90.0),
+    (Col::Size, "Size", "size", false, 80.0),
     (Col::Folder, "Folder", "folder", false, 180.0),
-    (Col::Modified, "Modified", "modified", false, 88.0),
+    (Col::Modified, "Modified", "modified", false, 90.0),
+    (Col::File, "File", "file", false, 240.0),
     (Col::Path, "Path", "path", false, 360.0),
+    (Col::Lufs, "LUFS", "lufs", false, 64.0),
+    (Col::Peak, "Peak", "peak", false, 64.0),
+    (Col::Spectrum, "Spectrum", "spectrum", false, 110.0),
 ];
+
+/// Numbers read best right-aligned, as their header is.
+fn right_aligned(col: Col) -> bool {
+    matches!(col, Col::Bpm | Col::Length | Col::Size | Col::Bitrate | Col::Year | Col::Shift | Col::Rate | Col::Lufs | Col::Peak)
+}
 
 fn header_name(col: Col, settings: &Settings) -> &'static str {
     match (col, settings.wheel) {
@@ -1032,6 +1103,9 @@ fn sort_val(col: Col, row: &Row, item: &Item) -> Option<SortVal> {
             }
             Text(fold(&a.genre))
         }
+        Col::Lufs => Num(a.lufs?),
+        Col::Peak => Num(a.true_peak?),
+        Col::Spectrum => Num(a.cutoff_hz?),
         Col::Star | Col::File | Col::Size | Col::Modified | Col::Path | Col::Folder => unreachable!(),
     })
 }
@@ -1144,32 +1218,33 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// A gear drawn as an outline, so it looks the same on every platform's fonts.
+/// Settings: a small outlined gear in the muted icon colour, the same size as the other icons.
 fn gear_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-    let color = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    let pal = theme::pal(ui.visuals().dark_mode);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, 6.0, pal.hover);
     }
+    let color = if resp.hovered() { pal.text } else { pal.faint };
     let c = rect.center();
-    let (teeth, r_out, r_in) = (8usize, 8.6f32, 6.4f32);
+    let (teeth, r_out, r_in) = (8usize, 6.6f32, 5.0f32);
     let n = teeth * 4;
     let pts: Vec<egui::Pos2> = (0..n)
         .map(|i| {
-            // Each tooth: two points on the outer radius, then two on the inner one.
             let a = (i as f32 + 0.5) / n as f32 * std::f32::consts::TAU;
             let r = if i % 4 < 2 { r_out } else { r_in };
             c + egui::vec2(a.cos(), a.sin()) * r
         })
         .collect();
-    let stroke = egui::Stroke::new(1.5, color);
+    let stroke = egui::Stroke::new(1.2, color);
     ui.painter().add(egui::Shape::closed_line(pts, stroke));
-    ui.painter().circle_stroke(c, 2.6, stroke);
+    ui.painter().circle_stroke(c, 2.0, stroke);
     resp
 }
 
 enum JobKind {
-    Full,
+    /// Full analysis; true adds loudness and the spectrum check.
+    Full(bool),
     /// Cached analysis whose tags need re-reading.
     Tags(Box<Analysis>),
 }
@@ -1216,6 +1291,7 @@ struct App {
     /// Row shown in the inspector.
     selected: Option<u64>,
     inspector_open: bool,
+    settings_section: usize,
 }
 
 /// Files found by a background folder scan: (path, size, mtime in ns).
@@ -1242,10 +1318,10 @@ impl App {
                 let job = rx.lock().unwrap().recv();
                 let Ok((id, path, kind)) = job else { break };
                 let result = std::panic::catch_unwind(|| match kind {
-                    JobKind::Full => {
+                    JobKind::Full(adv) => {
                         let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > BIG_FILE);
                         let _gate = big.then(|| BIG_GATE.lock().unwrap_or_else(|e| e.into_inner()));
-                        analyze::analyze(&path)
+                        analyze::analyze_with(&path, adv)
                     }
                     JobKind::Tags(mut a) => {
                         analyze::refresh_meta(&path, &mut a);
@@ -1291,6 +1367,7 @@ impl App {
             window_size: None,
             selected: None,
             inspector_open: false,
+            settings_section: 0,
         };
         if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
@@ -1329,7 +1406,7 @@ impl App {
     }
 
     /// Runs the startup card. Returns true while it is still showing.
-    fn boot_frame(&mut self, ui: &mut egui::Ui) -> bool {
+    fn boot_frame(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
         let ctx = ui.ctx().clone();
         let Some(mut boot) = self.boot.take() else { return false };
         while let Ok(msg) = boot.rx.try_recv() {
@@ -1390,7 +1467,13 @@ impl App {
         let mut size = egui::Vec2::from(self.window_size.unwrap_or(MAIN_SIZE));
         let card = ctx.input(|i| i.viewport().outer_rect);
         let monitor = ctx.input(|i| i.viewport().monitor_size);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        #[cfg(target_os = "macos")]
+        set_window_buttons_hidden(frame, false);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = frame;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(640.0, 320.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -1500,12 +1583,15 @@ impl App {
                 &path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
             );
             let (uid, job) = (self.id(), self.id());
+            let adv = self.settings.advanced;
             let (state, bpm_mult, kind) = match self.cache.get_sig(&path, size, mtime) {
+                // Advanced analysis switched on after this file was analysed: run it again, quietly.
+                Some(e) if adv && !e.analysis.advanced => (State::Done(e.analysis.clone()), e.bpm_mult, Some(JobKind::Full(true))),
                 Some(e) if e.analysis.meta_version < analyze::META_VERSION => {
                     (State::Done(e.analysis.clone()), e.bpm_mult, Some(JobKind::Tags(Box::new(e.analysis.clone()))))
                 }
                 Some(e) => (State::Done(e.analysis.clone()), e.bpm_mult, None),
-                None => (State::Pending, 1.0, Some(JobKind::Full)),
+                None => (State::Pending, 1.0, Some(JobKind::Full(adv))),
             };
             let t = &mut self.tabs[tab];
             t.paths.insert(path.clone());
@@ -1653,7 +1739,7 @@ impl App {
                     row.state = State::Pending;
                     row.bpm_mult = 1.0;
                 }
-                let _ = self.jobs.send((job, path, JobKind::Full));
+                let _ = self.jobs.send((job, path, JobKind::Full(self.settings.advanced)));
             }
             Action::SetReference(r) => {
                 self.tabs[active].reference = r;
@@ -1894,7 +1980,7 @@ impl App {
         let count_g = ui.painter().layout_no_wrap(compact_count(tab.rows.len()), egui::FontId::proportional(11.5), text_color.gamma_multiply(0.65));
         let slot_w = count_g.size().x.max(14.0);
         let dot_w = if dot.is_some() { 14.0 } else { 0.0 };
-        let (pad, gap, h) = (12.0, 6.0, 30.0);
+        let (pad, gap, h) = (12.0, 6.0, 31.0);
         let width = pad + dot_w + name_g.size().x + gap + slot_w + 8.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click_and_drag());
         let hovered = (resp.hovered() || resp.context_menu_opened()) && self.drag_tab.is_none();
@@ -1981,16 +2067,15 @@ impl App {
             return;
         }
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(format!("{APP_NAME} – {}", tr("Settings")))
-            .with_inner_size([560.0, 680.0])
-            .with_min_inner_size([440.0, 360.0]);
+            .with_title(tr("Settings"))
+            .with_inner_size([780.0, 520.0])
+            .with_min_inner_size([620.0, 420.0]);
         if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
             builder = builder.with_icon(Arc::new(icon));
         }
         let mut open = true;
         let vid = egui::ViewportId::from_hash_of("otodori-settings");
         if !self.settings_shown {
-            // Bring the window forward when it opens (and when the gear is clicked while it's already open).
             ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
             self.settings_shown = true;
         }
@@ -1998,208 +2083,209 @@ impl App {
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 open = false;
             }
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
-            });
+            self.settings_contents(ui);
         });
         if !open {
             self.show_settings = false;
             self.settings_shown = false;
-            self.zoom_edit = None;
         }
     }
 
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
+        let pal = theme::pal(ui.visuals().dark_mode);
         let mut check_now = false;
         let mut install_now: Option<update::Release> = None;
         let mut restart_now = false;
         let mut clear_cache = false;
         let mut reset_columns = false;
+        const SECTIONS: [&str; 5] = ["General", "Appearance", "Analysis", "Library", "Updates"];
+
+        egui::Panel::left("settings-nav")
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top: 18, bottom: 12 }))
+            .exact_size(180.0)
+            .resizable(false)
+            .show(ui, |ui| {
+                for (i, s) in SECTIONS.iter().enumerate() {
+                    let selected = self.settings_section == i;
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                    if selected || resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, if selected { pal.selected } else { pal.hover });
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        tr(s),
+                        egui::FontId::proportional(13.0),
+                        if selected { pal.text } else { pal.muted },
+                    );
+                    if resp.clicked() {
+                        self.settings_section = i;
+                    }
+                    ui.add_space(2.0);
+                }
+            });
 
         let update_state = self.update.lock().map(|s| s.clone()).unwrap_or(UpdState::Idle);
         let cache_n = self.cache.map.len();
         let lib_n = self.library.map.len();
-        let zoom_edit = &mut self.zoom_edit;
-        let s = &mut self.settings;
-        let section = |ui: &mut egui::Ui, title: &str| {
-            ui.add_space(6.0);
-            ui.label(RichText::new(title).strong().size(14.5));
-            ui.end_row();
-        };
-        egui::Grid::new("settings").num_columns(2).spacing([28.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
-            section(ui, tr("Appearance"));
-            ui.label(tr("Language"));
-            let current = s.language.map_or(tr("System"), |l| l.native_name());
-            egui::ComboBox::from_id_salt("language").selected_text(current).show_ui(ui, |ui| {
-                ui.selectable_value(&mut s.language, None, tr("System"));
-                for l in Lang::ALL {
-                    ui.selectable_value(&mut s.language, Some(l), l.native_name());
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Theme"));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.theme, ThemeChoice::System, tr("System"));
-                ui.selectable_value(&mut s.theme, ThemeChoice::Dark, tr("Dark"));
-                ui.selectable_value(&mut s.theme, ThemeChoice::Light, tr("Light"));
-            });
-            ui.end_row();
-            ui.label(tr("Accent"));
-            ui.horizontal(|ui| {
-                const ACCENTS: [[u8; 3]; 6] = [[0x6f, 0xb0, 0x8e], [0x7a, 0xa6, 0xd0], [0xd9, 0xa4, 0x6c], [0xd0, 0x7a, 0x7a], [0xaa, 0x92, 0xd6], [0xd6, 0x8a, 0xb8]];
-                let none = s.accent.is_none();
-                if ui.add(egui::Button::selectable(none, tr("None"))).clicked() {
-                    s.accent = None;
-                }
-                for c in ACCENTS {
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                    ui.painter().circle_filled(r.center(), 7.0, Color32::from_rgb(c[0], c[1], c[2]));
-                    if s.accent == Some(c) {
-                        ui.painter().circle_stroke(r.center(), 9.0, egui::Stroke::new(1.5, ui.visuals().strong_text_color()));
-                    }
-                    if resp.clicked() {
-                        s.accent = Some(c);
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Zoom"));
-            ui.horizontal(|ui| {
-                // Applied when the slider is released, so the window doesn't rescale under the pointer.
-                let edit = zoom_edit.get_or_insert(s.zoom);
-                let r = ui.add(
-                    egui::Slider::new(edit, 0.7..=1.8)
-                        .step_by(0.05)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
-                );
-                let busy = r.dragged() || r.has_focus() || (r.hovered() && ui.input(|i| i.pointer.primary_down()));
-                if !busy && (*edit - s.zoom).abs() > 1e-4 {
-                    s.zoom = *edit;
-                }
-                if (s.zoom - 1.0).abs() > 1e-4 && ui.small_button(tr("Reset")).clicked() {
-                    s.zoom = 1.0;
-                    *edit = 1.0;
-                }
-            });
-            ui.end_row();
-
-            section(ui, tr("Keys"));
-            ui.label(tr("Key names"));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.spelling, Spelling::Mixed, tr("Standard"));
-                ui.selectable_value(&mut s.spelling, Spelling::Sharps, tr("Sharps"));
-                ui.selectable_value(&mut s.spelling, Spelling::Flats, tr("Flats"));
-            });
-            ui.end_row();
-            ui.label(tr("Key wheel"));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.wheel, WheelNotation::Camelot, "Camelot");
-                ui.selectable_value(&mut s.wheel, WheelNotation::OpenKey, "Open Key");
-            });
-            ui.end_row();
-
-            section(ui, tr("Tempo"));
-            ui.label(tr("BPM range")).on_hover_text(tr("Doubles or halves detected tempos to fit this range"));
-            let current = TEMPO_FLOORS.iter().find(|f| f.0 == s.tempo_floor).map_or(tr("Custom"), |f| if f.0 == 0.0 { tr("Auto") } else { f.1 });
-            egui::ComboBox::from_id_salt("tempo-range").selected_text(current).show_ui(ui, |ui| {
-                for (v, label) in TEMPO_FLOORS {
-                    ui.selectable_value(&mut s.tempo_floor, v, if v == 0.0 { tr("Auto") } else { label });
-                }
-            });
-            ui.end_row();
-
-            section(ui, tr("Library"));
-            ui.label(tr("Restore tabs on launch"));
-            ui.checkbox(&mut s.restore_session, "");
-            ui.end_row();
-            ui.label(tr("Analysis threads"));
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut s.threads).range(0..=32).custom_formatter(|v, _| {
-                    if v == 0.0 { tr("Auto").to_string() } else { format!("{v:.0}") }
-                }));
-                ui.weak(tr("Takes effect after restart"));
-            });
-            ui.end_row();
-            ui.label(tr("Cache"));
-            ui.horizontal(|ui| {
-                ui.weak(trf("{n} files", &[("n", &group_thousands(cache_n))]));
-                if ui.button(tr("Clear")).clicked() {
-                    clear_cache = true;
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Ratings & tags"));
-            ui.weak(trf("{n} files", &[("n", &group_thousands(lib_n))]));
-            ui.end_row();
-            ui.label(tr("Columns"));
-            if ui.button(tr("Reset layout")).clicked() {
-                reset_columns = true;
-            }
-            ui.end_row();
-
-            section(ui, tr("Updates"));
-            ui.label(tr("Check automatically"));
-            ui.checkbox(&mut s.auto_check_updates, "");
-            ui.end_row();
-            ui.label(tr("Install automatically"));
-            ui.checkbox(&mut s.auto_install_updates, "");
-            ui.end_row();
-            ui.label("");
-            ui.horizontal(|ui| {
-                let busy = matches!(update_state, UpdState::Checking | UpdState::Downloading(_));
-                if ui.add_enabled(!busy, egui::Button::new(tr("Check for Updates"))).clicked() {
-                    check_now = true;
-                }
-                match &update_state {
-                    UpdState::Idle => {}
-                    UpdState::Checking => {
-                        ui.spinner();
-                        ui.weak(tr("Checking…"));
-                    }
-                    UpdState::UpToDate => {
-                        ui.label(RichText::new(format!("✔ {}", tr("Otodori is up to date"))).color(Color32::from_rgb(110, 200, 120)));
-                    }
-                    UpdState::Available(r) => {
-                        ui.label(trf("{v} is available", &[("v", &r.version)]));
-                        if r.asset.is_some() {
-                            if ui.button(tr("Install")).clicked() {
-                                install_now = Some(r.clone());
-                            }
-                        } else {
-                            ui.hyperlink_to(tr("Download"), &r.page);
+        let section = self.settings_section.min(SECTIONS.len() - 1);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 28, right: 28, top: 20, bottom: 20 }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(RichText::new(tr(SECTIONS[section])).font(theme::medium(17.0)).color(pal.text));
+                    ui.add_space(14.0);
+                    let s = &mut self.settings;
+                    card(ui, &pal, |ui| match section {
+                        0 => {
+                            setting_row(ui, &pal, tr("Language"), tr("Interface language"), |ui| {
+                                let current = s.language.map_or(tr("System"), |l| l.native_name());
+                                egui::ComboBox::from_id_salt("language").selected_text(current).width(140.0).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut s.language, None, tr("System"));
+                                    for l in Lang::ALL {
+                                        ui.selectable_value(&mut s.language, Some(l), l.native_name());
+                                    }
+                                });
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Restore tabs on launch"), tr("Open the tabs you had last time"), |ui| {
+                                switch(ui, &pal, &mut s.restore_session);
+                            });
                         }
-                    }
-                    UpdState::Downloading(_) => {
-                        ui.spinner();
-                        ui.weak(tr("Downloading…"));
-                    }
-                    UpdState::Installed(v) => {
-                        ui.label(trf("{v} installed", &[("v", v)]));
-                        if ui.button(tr("Restart")).clicked() {
-                            restart_now = true;
+                        1 => {
+                            setting_row(ui, &pal, tr("Theme"), tr("Follow the system, or always light or dark"), |ui| {
+                                segmented(ui, &pal, &mut s.theme, &[(ThemeChoice::System, tr("System")), (ThemeChoice::Dark, tr("Dark")), (ThemeChoice::Light, tr("Light"))]);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Accent"), tr("Colour for active filters and highlights"), |ui| {
+                                const ACCENTS: [[u8; 3]; 6] = [[0x6f, 0xb0, 0x8e], [0x7a, 0xa6, 0xd0], [0xd9, 0xa4, 0x6c], [0xd0, 0x7a, 0x7a], [0xaa, 0x92, 0xd6], [0xd6, 0x8a, 0xb8]];
+                                for c in ACCENTS.iter().rev() {
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                                    ui.painter().circle_filled(r.center(), 7.0, Color32::from_rgb(c[0], c[1], c[2]));
+                                    if s.accent == Some(*c) {
+                                        ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.2, pal.text));
+                                    }
+                                    if resp.clicked() {
+                                        s.accent = Some(*c);
+                                    }
+                                }
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                                ui.painter().circle_stroke(r.center(), 6.5, egui::Stroke::new(1.2, pal.faint));
+                                ui.painter().line_segment([r.center() + egui::vec2(-4.5, 4.5), r.center() + egui::vec2(4.5, -4.5)], egui::Stroke::new(1.2, pal.faint));
+                                if s.accent.is_none() {
+                                    ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.2, pal.text));
+                                }
+                                if resp.on_hover_text(tr("None")).clicked() {
+                                    s.accent = None;
+                                }
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Zoom"), tr("Size of everything in the window"), |ui| {
+                                let mut z = (s.zoom * 100.0).round() as i32;
+                                let before = z;
+                                segmented(ui, &pal, &mut z, &[(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%"), (150, "150%")]);
+                                if z != before {
+                                    s.zoom = z as f32 / 100.0;
+                                }
+                            });
                         }
-                    }
-                    UpdState::Failed(e) => {
-                        ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
-                    }
-                }
+                        2 => {
+                            setting_row(ui, &pal, tr("Key names"), tr("How keys are spelled"), |ui| {
+                                segmented(ui, &pal, &mut s.spelling, &[(Spelling::Mixed, tr("Standard")), (Spelling::Sharps, tr("Sharps")), (Spelling::Flats, tr("Flats"))]);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Key wheel"), tr("Notation for harmonic mixing"), |ui| {
+                                segmented(ui, &pal, &mut s.wheel, &[(WheelNotation::Camelot, "Camelot"), (WheelNotation::OpenKey, "Open Key")]);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("BPM range"), tr("Doubles or halves detected tempos to fit this range"), |ui| {
+                                let current = TEMPO_FLOORS.iter().find(|f| f.0 == s.tempo_floor).map_or(tr("Custom"), |f| if f.0 == 0.0 { tr("Auto") } else { f.1 });
+                                egui::ComboBox::from_id_salt("tempo-range").selected_text(current).width(120.0).show_ui(ui, |ui| {
+                                    for (v, label) in TEMPO_FLOORS {
+                                        ui.selectable_value(&mut s.tempo_floor, v, if v == 0.0 { tr("Auto") } else { label });
+                                    }
+                                });
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Advanced analysis"), tr("Loudness, true peak, lossless check and confidence. Runs after the basic result."), |ui| {
+                                switch(ui, &pal, &mut s.advanced);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Analysis threads"), tr("Tracks analysed at once. Takes effect after restart."), |ui| {
+                                ui.add(egui::DragValue::new(&mut s.threads).range(0..=32).custom_formatter(|v, _| {
+                                    if v == 0.0 { tr("Auto").to_string() } else { format!("{v:.0}") }
+                                }));
+                            });
+                        }
+                        3 => {
+                            setting_row(ui, &pal, tr("Cache"), &trf("{n} tracks", &[("n", &group_thousands(cache_n))]), |ui| {
+                                if ui.button(tr("Clear")).clicked() {
+                                    clear_cache = true;
+                                }
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Ratings & tags"), tr("Kept by Otodori, never written into your files"), |ui| {
+                                ui.label(RichText::new(trf("{n} tracks", &[("n", &group_thousands(lib_n))])).color(pal.muted));
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Columns"), tr("Back to the default columns"), |ui| {
+                                if ui.button(tr("Reset")).clicked() {
+                                    reset_columns = true;
+                                }
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Data folder"), tr("Where settings, cache and ratings are kept"), |ui| {
+                                if ui.button(tr("Open")).clicked() {
+                                    if let Some(dir) = config_dir() {
+                                        open_path(&dir);
+                                    }
+                                }
+                            });
+                        }
+                        _ => {
+                            setting_row(ui, &pal, tr("Check automatically"), tr("Look for a new version when Otodori opens"), |ui| {
+                                switch(ui, &pal, &mut s.auto_check_updates);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Install automatically"), tr("Download in the background; it applies on the next launch"), |ui| {
+                                switch(ui, &pal, &mut s.auto_install_updates);
+                            });
+                            rule(ui, &pal);
+                            let status = match &update_state {
+                                UpdState::Checking => tr("Checking…").to_string(),
+                                UpdState::UpToDate => tr("Otodori is up to date").to_string(),
+                                UpdState::Available(r) => trf("{v} is available", &[("v", &r.version)]),
+                                UpdState::Downloading(_) => tr("Downloading…").to_string(),
+                                UpdState::Installed(v) => trf("{v} installed", &[("v", v)]),
+                                UpdState::Failed(e) => e.clone(),
+                                UpdState::Idle => String::new(),
+                            };
+                            let title = trf("Version {v}", &[("v", update::VERSION)]);
+                            setting_row(ui, &pal, &title, &status, |ui| match &update_state {
+                                UpdState::Available(r) if r.asset.is_some() => {
+                                    if ui.button(tr("Install")).clicked() {
+                                        install_now = Some(r.clone());
+                                    }
+                                }
+                                UpdState::Installed(_) => {
+                                    if ui.button(tr("Restart")).clicked() {
+                                        restart_now = true;
+                                    }
+                                }
+                                UpdState::Checking | UpdState::Downloading(_) => {
+                                    ui.spinner();
+                                }
+                                _ => {
+                                    if ui.button(tr("Check for Updates")).clicked() {
+                                        check_now = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
             });
-            ui.end_row();
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.weak(format!("{APP_NAME} {}", update::VERSION));
-            if let Some(dir) = config_dir() {
-                ui.weak("·");
-                if ui.add(egui::Label::new(RichText::new(tr("Open data folder")).weak()).sense(egui::Sense::click()))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    open_path(&dir);
-                }
-            }
-        });
 
         if clear_cache {
             self.cache.map.clear();
@@ -2322,7 +2408,7 @@ impl App {
                         ui.horizontal(|ui| {
                             let big = |ui: &mut egui::Ui, value: String, label: &str| {
                                 ui.vertical(|ui| {
-                                    let r = ui.add(egui::Label::new(RichText::new(&value).size(28.0).monospace().color(pal.text)).sense(egui::Sense::click()));
+                                    let r = ui.add(egui::Label::new(RichText::new(&value).font(theme::medium(26.0)).color(pal.text)).sense(egui::Sense::click()));
                                     if r.on_hover_text(tr("Click to copy")).clicked() {
                                         ui.ctx().copy_text(value.clone());
                                     }
@@ -2336,9 +2422,49 @@ impl App {
                         });
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&a.tier).color(theme::tier_color(&a.tier, pal)));
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, theme::tier_color(&a.tier, pal));
+                            ui.label(RichText::new(&a.tier).color(pal.text));
                             ui.label(RichText::new(fmt_duration(a.duration)).color(pal.muted));
                         });
+                        ui.add_space(12.0);
+                        // How sure the analysis is, and what else it could be.
+                        let mut facts: Vec<(&str, String, Option<Color32>)> = Vec::new();
+                        if let Some(c) = a.bpm_conf {
+                            let mut v = confidence_word(c).to_string();
+                            if let Some(alt) = a.bpm_alt {
+                                v.push_str(&format!(" · {} {:.1}", tr("also fits"), settings.fold_tempo(alt) * row.bpm_mult));
+                            }
+                            facts.push((tr("Tempo"), v, None));
+                        }
+                        if let Some(c) = a.key_conf {
+                            let mut v = confidence_word(c).to_string();
+                            if let Some((t, m)) = a.key_alt {
+                                v.push_str(&format!(" · {} {} / {}", tr("close to"), settings.key_name(t, m), settings.wheel(t, m)));
+                            }
+                            facts.push((tr("Key"), v, None));
+                        }
+                        if let Some(l) = a.lufs {
+                            let tp = a.true_peak.map(|p| format!(" · {p:.1} dBTP")).unwrap_or_default();
+                            facts.push((tr("Loudness"), format!("{l:.1} LUFS{tp}"), None));
+                        }
+                        if let Some(c) = a.cutoff_hz {
+                            let (v, color) = if a.looks_upscaled() {
+                                (trf("Stops at {f} kHz — may be from a lossy file", &[("f", &format!("{:.1}", c / 1000.0))]), Some(theme::tier_color("Hi-Res", pal)))
+                            } else {
+                                (trf("Up to {f} kHz", &[("f", &format!("{:.1}", c / 1000.0))]), None)
+                            };
+                            facts.push((tr("Spectrum"), v, color));
+                        }
+                        if !facts.is_empty() {
+                            egui::Grid::new("inspector-analysis").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                                for (k, v, c) in facts {
+                                    ui.label(RichText::new(k).size(12.0).color(pal.faint));
+                                    ui.add(egui::Label::new(RichText::new(v).size(12.0).color(c.unwrap_or(pal.text))).wrap());
+                                    ui.end_row();
+                                }
+                            });
+                        }
                     } else if let State::Failed(err) = &row.state {
                         ui.label(RichText::new(err).color(ui.visuals().error_fg_color));
                     }
@@ -2524,6 +2650,21 @@ impl App {
         if prev.as_ref().map(|p| p.zoom) != Some(self.settings.zoom) {
             ctx.set_zoom_factor(self.settings.zoom);
         }
+        if prev.as_ref().is_some_and(|p| !p.advanced) && self.settings.advanced {
+            let todo: Vec<(u64, PathBuf)> = self
+                .tabs
+                .iter()
+                .flat_map(|t| t.rows.iter())
+                .filter(|r| matches!(&r.state, State::Done(a) if !a.advanced))
+                .map(|r| (r.job, r.path.clone()))
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for (job, path) in todo {
+                if seen.insert(path.clone()) {
+                    let _ = self.jobs.send((job, path, JobKind::Full(true)));
+                }
+            }
+        }
         if prev.is_some() {
             write_config("settings.json", &self.settings);
         }
@@ -2546,7 +2687,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
-        if self.boot_frame(ui) {
+        if self.boot_frame(ui, _frame) {
             return;
         }
         if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
@@ -2618,9 +2759,23 @@ impl eframe::App for App {
 
         let mut action: Option<Action> = None;
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let lights = if cfg!(target_os = "macos") && !fullscreen { 78 } else { 8 };
         egui::Panel::top("tab-strip")
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }))
-            .show(ui, |ui| self.tab_bar(ui));
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: lights, right: 10, top: 5, bottom: 0 }))
+            .exact_size(36.0)
+            .show(ui, |ui| {
+                // Empty strip = title bar: drag moves the window, double-click zooms it.
+                let strip = ui.interact(ui.max_rect().expand2(egui::vec2(lights as f32, 3.0)), egui::Id::unique("strip-drag"), egui::Sense::click_and_drag());
+                if strip.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if strip.double_clicked() {
+                    let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                }
+                self.tab_bar(ui)
+            });
         self.status_bar(ui, &pal);
         if self.inspector_open {
             self.inspector(ui, &pal, &mut action);
@@ -2685,15 +2840,8 @@ impl eframe::App for App {
             tab.tag_filter.retain(|t| tab_tags.contains(t));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let search = egui::TextEdit::singleline(&mut tab.search)
-                    .hint_text(format!("🔍  {}", tr("Search")))
-                    .desired_width(220.0)
-                    .margin(egui::Margin::symmetric(10, 4));
-                ui.add(search);
-                if !tab.search.is_empty() && ui.add(egui::Button::new("×").frame(false)).clicked() {
-                    tab.search.clear();
-                }
-                ui.add_space(6.0);
+                search_field(ui, &pal, &mut tab.search);
+                ui.add_space(10.0);
 
                 // BPM
                 let bpm_set = tab.bpm_lo > 0.0 || tab.bpm_hi > 0.0;
@@ -2983,12 +3131,18 @@ impl eframe::App for App {
             let any_errors = tab.rows.iter().any(|r| matches!(r.state, State::Failed(_)));
             let shifted = tab.speed != 0.0;
             let mut sort = tab.sort;
+            let mut sort_click: Option<Col> = None;
             let rows = &tab.rows;
             let reference = tab.reference;
             let settings_ro: &Settings = settings;
             let visible_cols = settings_ro.visible();
 
             egui::ScrollArea::horizontal().id_salt("table-h").auto_shrink(false).show(ui, |ui| {
+            // One continuous header strip; the table itself draws no column lines.
+            let strip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 30.0));
+            ui.painter().rect_filled(strip, 0.0, pal.well);
+            ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0, pal.hair));
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::TRANSPARENT;
             let mut table = TableBuilder::new(ui)
                 .id_salt(("tracks", salt))
                 .striped(false)
@@ -3005,32 +3159,19 @@ impl eframe::App for App {
                 });
             }
             table
-                .header(28.0, |mut header| {
-                    for (col, _) in &cols {
+                .header(30.0, |mut header| {
+                    let last = cols.len().saturating_sub(1);
+                    for (ci, (col, _)) in cols.iter().enumerate() {
                         let (rect, _) = header.col(|ui| {
-                            let arrow = match sort {
-                                Some((c, true)) if c == *col => " ⏶",
-                                Some((c, false)) if c == *col => " ⏷",
-                                _ => "",
-                            };
-                            let sorted = matches!(sort, Some((c, _)) if c == *col);
-                            let r = ui.max_rect();
-                            ui.painter().rect_filled(r, 0.0, pal.well);
-                            ui.painter().hline(r.x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0, pal.hair));
-                            let text = RichText::new(format!("{}{arrow}", header_name(*col, settings_ro)))
-                                .size(12.0)
-                                .color(if sorted { pal.text } else { pal.muted });
-                            let r = ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click_and_drag()));
-                            if r.clicked() {
-                                sort = match sort {
-                                    Some((c, true)) if c == *col => Some((*col, false)),
-                                    Some((c, false)) if c == *col => None,
-                                    _ => Some((*col, true)),
-                                };
+                            if ci < last {
+                                let r = ui.max_rect();
+                                ui.painter().vline(r.right() + 3.5, r.y_range().shrink(7.0), egui::Stroke::new(1.0, pal.hair));
                             }
-                            if r.drag_started() && visible_cols.contains(col) {
-                                *drag_col = Some(*col);
+                            if right_aligned(*col) {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| header_label(ui, *col, sort, settings_ro, &pal, &visible_cols, drag_col, &mut sort_click));
+                                return;
                             }
+                            header_label(ui, *col, sort, settings_ro, &pal, &visible_cols, drag_col, &mut sort_click);
                         });
                         header_rects.push((*col, rect));
                     }
@@ -3044,8 +3185,14 @@ impl eframe::App for App {
                         for (col, _) in &cols {
                             trow.col(|ui| {
                                 let r = ui.max_rect();
-                                ui.painter().hline(r.x_range(), r.bottom() + 2.5, egui::Stroke::new(1.0, pal.hair));
-                                cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action)
+                                ui.painter().hline(r.x_range().expand(4.0), r.bottom() + 2.5, egui::Stroke::new(1.0, pal.hair));
+                                if right_aligned(*col) {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action)
+                                    });
+                                } else {
+                                    cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action)
+                                }
                             });
                         }
                         let resp = trow.response();
@@ -3063,6 +3210,14 @@ impl eframe::App for App {
                     });
                 });
             });
+            tab.sort = sort;
+            if let Some(col) = sort_click {
+                sort = match sort {
+                    Some((c, true)) if c == col => Some((col, false)),
+                    Some((c, false)) if c == col => None,
+                    _ => Some((col, true)),
+                };
+            }
             tab.sort = sort;
             tab.view = Some((view_key, items));
 
@@ -3142,12 +3297,52 @@ impl eframe::App for App {
     }
 }
 
-/// A toolbar control that opens a small popover. Active ones read in full ink, idle ones muted.
+/// The search box: a rounded field with a drawn magnifier and a clear button once there's text.
+fn search_field(ui: &mut egui::Ui, pal: &theme::Pal, text: &mut String) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 26.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 7.0, ui.visuals().extreme_bg_color);
+    let icon = egui::pos2(rect.left() + 14.0, rect.center().y);
+    ui.painter().circle_stroke(icon - egui::vec2(1.0, 1.0), 4.2, egui::Stroke::new(1.2, pal.faint));
+    ui.painter().line_segment([icon + egui::vec2(2.2, 2.2), icon + egui::vec2(5.0, 5.0)], egui::Stroke::new(1.2, pal.faint));
+    let field = egui::Rect::from_min_max(egui::pos2(rect.left() + 26.0, rect.top()), egui::pos2(rect.right() - 22.0, rect.bottom()));
+    // A child area, so the field doesn't move the toolbar's own cursor.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.add_sized(
+        field.size(),
+        egui::TextEdit::singleline(text)
+            .hint_text(RichText::new(tr("Search")).color(pal.faint))
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .margin(egui::Margin::symmetric(2, 0)),
+    );
+    if !text.is_empty() {
+        let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 12.0, rect.center().y), egui::vec2(16.0, 16.0));
+        let r = ui.interact(x, egui::Id::unique("search-clear"), egui::Sense::click());
+        let c = if r.hovered() { pal.text } else { pal.faint };
+        ui.painter().line_segment([x.center() - egui::vec2(3.5, 3.5), x.center() + egui::vec2(3.5, 3.5)], egui::Stroke::new(1.2, c));
+        ui.painter().line_segment([x.center() + egui::vec2(-3.5, 3.5), x.center() + egui::vec2(3.5, -3.5)], egui::Stroke::new(1.2, c));
+        if r.clicked() {
+            text.clear();
+        }
+    }
+}
+
+/// A toolbar control that opens a small popover: a pill like the other controls, with a small
+/// chevron. Active ones read in full ink on a light fill, idle ones muted.
 fn chip(ui: &mut egui::Ui, pal: &theme::Pal, label: &str, active: bool, content: impl FnOnce(&mut egui::Ui)) {
     let color = if active { theme::accent(pal) } else { pal.muted };
-    let text = RichText::new(format!("{label}  ⏷")).size(12.5).color(color);
-    let fill = if active { pal.hover } else { Color32::TRANSPARENT };
-    let resp = ui.add(egui::Button::new(text).fill(fill).corner_radius(11.0).min_size(egui::vec2(0.0, 24.0)));
+    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), color);
+    let size = egui::vec2(galley.size().x + 10.0 + 8.0 + 14.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.hovered() || active { pal.hover } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, pal.hair), egui::StrokeKind::Inside);
+    ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    let cx = rect.right() - 13.0;
+    let cy = rect.center().y;
+    let stroke = egui::Stroke::new(1.1, if active { color } else { pal.faint });
+    ui.painter().line_segment([egui::pos2(cx - 3.0, cy - 1.5), egui::pos2(cx, cy + 1.5)], stroke);
+    ui.painter().line_segment([egui::pos2(cx, cy + 1.5), egui::pos2(cx + 3.0, cy - 1.5)], stroke);
     egui::Popup::menu(&resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -3164,17 +3359,135 @@ fn chip_tag(ui: &mut egui::Ui, pal: &theme::Pal, text: &str, user: bool) -> egui
 
 /// Toggle for the details panel, drawn as a window with a right-hand pane.
 fn sidebar_button(ui: &mut egui::Ui, pal: &theme::Pal, on: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::click());
-    let c = if on || resp.hovered() { pal.text } else { pal.muted };
-    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 11.0));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, pal.hover);
+    }
+    let c = if resp.hovered() { pal.text } else { pal.faint };
+    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 11.0));
     let p = ui.painter();
-    p.rect_stroke(r, 2.0, egui::Stroke::new(1.2, c), egui::StrokeKind::Inside);
+    p.rect_stroke(r, 2.0, egui::Stroke::new(1.1, c), egui::StrokeKind::Inside);
     let split = r.right() - 5.0;
-    p.vline(split, r.y_range(), egui::Stroke::new(1.2, c));
+    p.vline(split, r.y_range(), egui::Stroke::new(1.1, c));
     if on {
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(split, r.top()), r.max), 1.0, c);
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(split, r.top()), r.max), 1.0, c.gamma_multiply(0.7));
     }
     resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_label(
+    ui: &mut egui::Ui,
+    col: Col,
+    sort: Option<(Col, bool)>,
+    settings: &Settings,
+    pal: &theme::Pal,
+    visible: &[Col],
+    drag_col: &mut Option<Col>,
+    sort_click: &mut Option<Col>,
+) {
+    let sorted = matches!(sort, Some((c, _)) if c == col);
+    let arrow = match sort {
+        Some((c, true)) if c == col => "  ↑",
+        Some((c, false)) if c == col => "  ↓",
+        _ => "",
+    };
+    let text = RichText::new(format!("{}{arrow}", header_name(col, settings))).size(12.0).color(if sorted { pal.text } else { pal.muted });
+    let r = ui.add(egui::Label::new(text).selectable(false).truncate().sense(egui::Sense::click_and_drag()));
+    if r.clicked() {
+        *sort_click = Some(col);
+    }
+    if r.drag_started() && visible.contains(&col) {
+        *drag_col = Some(col);
+    }
+}
+
+/// A raised card holding rows of settings.
+fn card(ui: &mut egui::Ui, pal: &theme::Pal, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(pal.raised)
+        .stroke(egui::Stroke::new(1.0, pal.hair))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui)
+        });
+}
+
+/// One setting: its name and a one-line description on the left, its control on the right.
+fn setting_row(ui: &mut egui::Ui, pal: &theme::Pal, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(54.0);
+        let w = (ui.available_width() - 260.0).max(180.0);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            ui.add_space(9.0);
+            ui.label(RichText::new(title).size(13.0).color(pal.text));
+            if !desc.is_empty() {
+                ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(pal.muted)).wrap());
+            }
+            ui.add_space(9.0);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+fn rule(ui: &mut egui::Ui, pal: &theme::Pal) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1.0, pal.hair));
+}
+
+/// An on/off switch.
+fn switch(ui: &mut egui::Ui, pal: &theme::Pal, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(34.0, 20.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track = if *on { theme::accent(pal).gamma_multiply(if theme::accent(pal) == pal.text { 0.85 } else { 1.0 }) } else { pal.selected };
+    ui.painter().rect_filled(rect, 10.0, track);
+    let knob = if *on && theme::accent(pal) == pal.text { pal.doc } else { Color32::WHITE };
+    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.5, knob);
+    resp
+}
+
+/// A segmented control: one pill track, the chosen segment raised.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, pal: &theme::Pal, value: &mut T, options: &[(T, &str)]) {
+    let font = egui::FontId::proportional(12.5);
+    let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), pal.text)).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 20.0).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 26.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, pal.hover);
+    let mut x = rect.left() + 2.0;
+    for (i, ((v, _), g)) in options.iter().zip(galleys).enumerate() {
+        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), egui::vec2(widths[i], 22.0));
+        let resp = ui.interact(seg, ui.scope_id().with(("seg", i)), egui::Sense::click());
+        let selected = *value == *v;
+        if selected {
+            ui.painter().rect_filled(seg, 6.0, pal.raised.gamma_multiply(1.0));
+            ui.painter().rect_stroke(seg, 6.0, egui::Stroke::new(1.0, pal.hair), egui::StrokeKind::Inside);
+        }
+        let color = if selected { pal.text } else if resp.hovered() { pal.text } else { pal.muted };
+        ui.painter().galley_with_override_text_color(egui::pos2(seg.center().x - g.size().x / 2.0, seg.center().y - g.size().y / 2.0), g, color);
+        if resp.clicked() {
+            *value = *v;
+        }
+        x += widths[i];
+    }
+}
+
+fn confidence_word(c: f32) -> &'static str {
+    if c >= 0.5 {
+        tr("Confident")
+    } else if c >= 0.2 {
+        tr("Fairly sure")
+    } else {
+        tr("Uncertain")
+    }
 }
 
 fn plain(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
@@ -3184,10 +3497,8 @@ fn plain(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
 
 /// A value that copies itself when clicked.
 fn copyable(ui: &mut egui::Ui, text: String, shifted: bool, out: &mut Vec<egui::Response>) {
-    let mut rich = RichText::new(&text).monospace().strong();
-    if shifted {
-        rich = rich.color(Color32::from_rgb(240, 160, 90));
-    }
+    let pal = theme::pal(ui.visuals().dark_mode);
+    let rich = RichText::new(&text).color(if shifted { theme::tier_color("Hi-Res", &pal) } else { pal.text });
     let r = ui.add(egui::Label::new(rich).selectable(false).sense(egui::Sense::click())).on_hover_text(tr("Click to copy"));
     if r.clicked() {
         ui.ctx().copy_text(text);
@@ -3249,7 +3560,7 @@ fn cell(
             return;
         }
         Col::Size => {
-            plain(ui, RichText::new(fmt_size(row.size)).monospace());
+            plain(ui, RichText::new(fmt_size(row.size)).color(pal.muted));
             return;
         }
         Col::Modified => {
@@ -3311,8 +3622,19 @@ fn cell(
         }
     };
     match col {
-        Col::Bpm => copyable(ui, format!("{:.1}", e.bpm), shifted || row.bpm_mult != 1.0, out),
-        Col::Key => copyable(ui, settings.key_name(e.tonic, e.minor).to_string(), shifted, out),
+        Col::Bpm => {
+            copyable(ui, format!("{:.1}", e.bpm), shifted || row.bpm_mult != 1.0, out);
+            if a.bpm_conf.is_some_and(|c| c < 0.15) {
+                ui.label(RichText::new("?").size(11.0).color(pal.faint)).on_hover_text(tr("Tempo is uncertain"));
+            }
+        }
+        Col::Key => {
+            copyable(ui, settings.key_name(e.tonic, e.minor).to_string(), shifted, out);
+            if let Some((t, m)) = a.key_alt {
+                let alt = format!("{} / {}", settings.key_name(t, m), settings.wheel(t, m));
+                ui.label(RichText::new("?").size(11.0).color(pal.faint)).on_hover_text(trf("Could also be {k}", &[("k", &alt)]));
+            }
+        }
         Col::Camelot => copyable(ui, settings.wheel(e.tonic, e.minor), shifted, out),
         Col::Shift => {
             if let Some(m) = &item.m {
@@ -3330,8 +3652,9 @@ fn cell(
         }
         Col::Length => plain(ui, fmt_duration(a.duration)),
         Col::Quality => {
-            let color = theme::tier_color(&a.tier, pal);
-            plain(ui, RichText::new(a.tier.as_str()).color(color).strong());
+            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.5, theme::tier_color(&a.tier, pal));
+            plain(ui, RichText::new(a.tier.as_str()).color(pal.muted));
         }
         Col::Format => plain(ui, a.quality.as_str()),
         Col::Title => plain(ui, a.title.as_str()),
@@ -3345,6 +3668,18 @@ fn cell(
         Col::Bitrate => plain(ui, qparts(&a.quality).bitrate),
         Col::Year => plain(ui, a.year.map(|y| y.to_string()).unwrap_or_default()),
         Col::Genre => plain(ui, a.genre.as_str()),
+        Col::Lufs => plain(ui, RichText::new(a.lufs.map(|v| format!("{v:.1}")).unwrap_or_default()).color(pal.muted)),
+        Col::Peak => plain(ui, RichText::new(a.true_peak.map(|v| format!("{v:.1}")).unwrap_or_default()).color(pal.muted)),
+        Col::Spectrum => {
+            if let Some(c) = a.cutoff_hz {
+                let text = format!("{:.1} kHz", c / 1000.0);
+                if a.looks_upscaled() {
+                    plain(ui, RichText::new(format!("{text}  ⚠")).color(theme::tier_color("Hi-Res", pal)));
+                } else {
+                    plain(ui, RichText::new(text).color(pal.muted));
+                }
+            }
+        }
         Col::Star | Col::Rating | Col::Tags | Col::Size | Col::Modified | Col::Folder | Col::Path => {}
     }
 }
@@ -3517,6 +3852,7 @@ mod tests {
             bpm, tonic: 0, minor: false, duration: 1.0,
             title: String::new(), artist: String::new(), album: String::new(),
             quality: String::new(), tier: "Lossy".into(), rating: None, tags: vec![], meta_version: 0, year: None, genre: String::new(),
+            bpm_conf: None, bpm_alt: None, key_conf: None, key_alt: None, advanced: false, lufs: None, true_peak: None, cutoff_hz: None, cutoff_sharp: false,
         }
     }
 
