@@ -251,7 +251,6 @@ fn main() -> eframe::Result {
             .with_inner_size(SPLASH_SIZE)
             .with_decorations(false)
             .with_resizable(false)
-            .with_transparent(true)
             .with_icon(Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()))
             .with_drag_and_drop(true),
         centered: true,
@@ -1099,10 +1098,11 @@ fn platform_label() -> String {
 /// The startup / About card: logo, name, version, then a few lines of detail.
 /// Returns the card's rect.
 fn draw_card(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, lines: &[(String, bool)], progress: Option<f32>) -> egui::Rect {
-    let rect = ui.max_rect().shrink(1.0);
+    // The card fills its (opaque, borderless) window edge to edge.
+    let rect = ui.max_rect();
     let p = ui.painter();
-    p.rect_filled(rect, 14.0, Color32::from_rgb(24, 25, 29));
-    p.rect_stroke(rect, 14.0, egui::Stroke::new(1.0, Color32::from_gray(52)), egui::StrokeKind::Inside);
+    p.rect_filled(rect, 0.0, Color32::from_rgb(24, 25, 29));
+    p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Color32::from_gray(52)), egui::StrokeKind::Inside);
 
     let left = rect.left() + 36.0;
     let top = rect.top() + 36.0;
@@ -1430,8 +1430,7 @@ impl App {
             .with_title(tr("About Otodori"))
             .with_inner_size(SPLASH_SIZE)
             .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(true);
+            .with_resizable(false);
         if let Some(c) = center {
             builder = builder.with_position(c - egui::vec2(SPLASH_SIZE[0], SPLASH_SIZE[1]) / 2.0);
         }
@@ -2428,10 +2427,6 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4] // the startup card has rounded corners; panels paint their own background
-    }
-
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
