@@ -83,6 +83,17 @@ fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
 
 /// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
 const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Song checker", ["곡 체커", "歌曲检查器", "歌曲檢查器", "ソングチェッカー"]),
+    ("Loading settings", ["설정 불러오는 중", "正在载入设置", "正在載入設定", "設定を読み込み中"]),
+    ("Loading analysis cache", ["분석 캐시 불러오는 중", "正在载入分析缓存", "正在載入分析快取", "分析キャッシュを読み込み中"]),
+    ("Loading ratings & tags", ["평점 및 태그 불러오는 중", "正在载入评分与标签", "正在載入評分與標籤", "評価とタグを読み込み中"]),
+    ("Restoring tabs", ["탭 복원 중", "正在恢复标签页", "正在還原分頁", "タブを復元中"]),
+    ("Checking for updates", ["업데이트 확인 중", "正在检查更新", "正在檢查更新", "アップデートを確認中"]),
+    ("Couldn't check for updates", ["업데이트를 확인할 수 없습니다", "无法检查更新", "無法檢查更新", "アップデートを確認できませんでした"]),
+    ("Ready", ["준비 완료", "就绪", "就緒", "準備完了"]),
+    ("Settings…", ["설정…", "设置…", "設定…", "設定…"]),
+    ("About Otodori", ["Otodori 정보", "关于 Otodori", "關於 Otodori", "Otodori について"]),
+    ("Click anywhere to close", ["아무 곳이나 클릭하여 닫기", "点击任意位置关闭", "點擊任意位置關閉", "クリックで閉じる"]),
     ("Scanning…", ["스캔 중…", "正在扫描…", "正在掃描…", "スキャン中…"]),
     ("Settings", ["설정", "设置", "設定", "設定"]),
     ("New tab", ["새 탭", "新建标签页", "新增分頁", "新規タブ"]),

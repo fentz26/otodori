@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 const APP_NAME: &str = "Otodori";
+const SPLASH_SIZE: [f32; 2] = [580.0, 340.0];
+const MAIN_SIZE: [f32; 2] = [1240.0, 680.0];
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Anything else (lyrics, cover art, cue sheets, ...) is ignored when dropped.
@@ -203,8 +205,9 @@ fn main() -> eframe::Result {
     // CLI mode: otodori <file>... prints results and exits; otodori --gui <file>... opens the window with them.
     let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let open_settings = args.iter().any(|a| a.as_os_str() == "--settings");
-    args.retain(|a| a.as_os_str() != "--settings");
-    let gui = open_settings || args.first().is_some_and(|a| a.as_os_str() == "--gui");
+    let open_about = args.iter().any(|a| a.as_os_str() == "--about");
+    args.retain(|a| a.as_os_str() != "--settings" && a.as_os_str() != "--about");
+    let gui = open_settings || open_about || args.first().is_some_and(|a| a.as_os_str() == "--gui");
     if args.first().is_some_and(|a| a.as_os_str() == "--gui") {
         args.remove(0);
     }
@@ -241,13 +244,17 @@ fn main() -> eframe::Result {
     }
 
     migrate_config_dir();
+    // The window opens as the borderless startup card and becomes the main window once loaded.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
-            .with_inner_size([1240.0, 640.0])
-            .with_min_inner_size([640.0, 320.0])
+            .with_inner_size(SPLASH_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
             .with_icon(Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()))
             .with_drag_and_drop(true),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native(
@@ -256,6 +263,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = App::new(cc.egui_ctx.clone());
             app.show_settings = open_settings;
+            app.show_about = open_about;
             if !args.is_empty() {
                 app.handle_drop(args);
             }
@@ -567,6 +575,7 @@ struct Settings {
     known_columns: Vec<String>,
     /// None follows the system language.
     language: Option<Lang>,
+    window_size: Option<[f32; 2]>,
     auto_check_updates: bool,
     auto_install_updates: bool,
     /// Unix seconds of the last automatic update check.
@@ -586,6 +595,7 @@ impl Default for Settings {
             columns: Vec::new(),
             known_columns: Vec::new(),
             language: None,
+            window_size: None,
             auto_check_updates: true,
             auto_install_updates: true,
             last_update_check: 0,
@@ -1056,6 +1066,84 @@ struct TagEdit {
 
 // ---------------------------------------------------------------- app
 
+/// Startup: cache and library load on a thread while the startup card shows progress.
+struct Boot {
+    rx: mpsc::Receiver<BootMsg>,
+    log: Vec<String>,
+    started: Instant,
+    loaded_at: Option<Instant>,
+    update_reported: bool,
+    ready_at: Option<Instant>,
+}
+
+enum BootMsg {
+    Line(String),
+    Loaded(Box<(Cache, Library)>),
+}
+
+fn platform_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        o => o,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        a => a,
+    };
+    format!("{os} · {arch}")
+}
+
+/// The startup / About card: logo, name, version, then a few lines of detail.
+/// Returns the card's rect.
+fn draw_card(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, lines: &[(String, bool)], progress: Option<f32>) -> egui::Rect {
+    let rect = ui.max_rect().shrink(1.0);
+    let p = ui.painter();
+    p.rect_filled(rect, 14.0, Color32::from_rgb(24, 25, 29));
+    p.rect_stroke(rect, 14.0, egui::Stroke::new(1.0, Color32::from_gray(52)), egui::StrokeKind::Inside);
+
+    let left = rect.left() + 36.0;
+    let top = rect.top() + 36.0;
+    if let Some(icon) = icon {
+        let r = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(84.0, 84.0));
+        p.image(icon.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    let tx = left + 84.0 + 22.0;
+    p.text(egui::pos2(tx, top + 6.0), egui::Align2::LEFT_TOP, APP_NAME, egui::FontId::proportional(34.0), Color32::WHITE);
+    p.text(
+        egui::pos2(tx, top + 50.0),
+        egui::Align2::LEFT_TOP,
+        format!("{}  ·  {}", tr("Song checker"), update::VERSION),
+        egui::FontId::proportional(14.0),
+        Color32::from_gray(150),
+    );
+
+    // Detail lines, newest last.
+    let mut y = rect.bottom() - 52.0;
+    for (text, bright) in lines.iter().rev().take(5) {
+        let c = if *bright { Color32::from_gray(210) } else { Color32::from_gray(110) };
+        p.text(egui::pos2(left, y), egui::Align2::LEFT_BOTTOM, text, egui::FontId::monospace(11.5), c);
+        y -= 17.0;
+    }
+    if let Some(t) = progress {
+        let bar = egui::Rect::from_min_size(egui::pos2(left, rect.bottom() - 36.0), egui::vec2(rect.width() - 72.0, 2.0));
+        p.rect_filled(bar, 1.0, Color32::from_gray(45));
+        let w = bar.width() * 0.25;
+        let x = bar.left() + (bar.width() - w) * (0.5 - 0.5 * (t * 2.2).cos());
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, bar.top()), egui::vec2(w, 2.0)), 1.0, Color32::from_gray(200));
+    }
+    p.text(
+        egui::pos2(rect.right() - 36.0, rect.bottom() - 18.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "AGPL-3.0",
+        egui::FontId::proportional(11.0),
+        Color32::from_gray(90),
+    );
+    rect
+}
+
 #[derive(Clone)]
 enum UpdState {
     Idle,
@@ -1139,6 +1227,11 @@ struct App {
     scans: mpsc::Receiver<ScanMsg>,
     scan_tx: mpsc::Sender<ScanMsg>,
     profile: (f32, Instant),
+    boot: Option<Boot>,
+    show_about: bool,
+    about_focused: bool,
+    /// Main window size, remembered between launches.
+    window_size: Option<[f32; 2]>,
 }
 
 /// Files found by a background folder scan: (path, size, mtime in ns).
@@ -1194,8 +1287,8 @@ impl App {
             jobs: tx,
             results: res_rx,
             next_id: 0,
-            cache: Cache::load("cache.json"),
-            library: Library::load("library.json"),
+            cache: Store { file: "cache.json", map: HashMap::new(), dirty: false, last_save: None, saving: Arc::default() },
+            library: Store { file: "library.json", map: HashMap::new(), dirty: false, last_save: None, saving: Arc::default() },
             last_session: String::new(),
             last_session_check: Instant::now(),
             zoom_edit: None,
@@ -1210,19 +1303,173 @@ impl App {
             scans: scan_rx,
             scan_tx,
             profile: (0.0, Instant::now()),
+            boot: None,
+            show_about: false,
+            about_focused: false,
+            window_size: None,
         };
         if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
             app.icon = Some(ctx.load_texture("otodori-icon", img, egui::TextureOptions::LINEAR));
         }
-        if app.settings.restore_session {
-            app.restore_session();
-        }
-        if app.settings.auto_check_updates && now_secs().saturating_sub(app.settings.last_update_check) > 6 * 3600 {
-            app.settings.last_update_check = now_secs();
-            app.check_updates();
-        }
+        app.window_size = app.settings.window_size;
+        i18n::set(app.settings.language.unwrap_or_else(Lang::system));
+        let (boot_tx, boot_rx) = mpsc::channel();
+        let boot_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let say = |s: String| {
+                let _ = boot_tx.send(BootMsg::Line(s));
+                boot_ctx.request_repaint();
+            };
+            say(tr("Loading settings").to_string());
+            say(tr("Loading analysis cache").to_string());
+            let cache = Cache::load("cache.json");
+            say(format!("{} — {}", tr("Loading analysis cache"), trf("{n} tracks", &[("n", &group_thousands(cache.map.len()))])));
+            say(tr("Loading ratings & tags").to_string());
+            let library = Library::load("library.json");
+            let _ = boot_tx.send(BootMsg::Loaded(Box::new((cache, library))));
+            boot_ctx.request_repaint();
+        });
+        app.boot = Some(Boot {
+            rx: boot_rx,
+            log: Vec::new(),
+            started: Instant::now(),
+            loaded_at: None,
+            update_reported: false,
+            ready_at: None,
+        });
         app
+    }
+
+    /// Runs the startup card. Returns true while it is still showing.
+    fn boot_frame(&mut self, ui: &mut egui::Ui) -> bool {
+        let ctx = ui.ctx().clone();
+        let Some(mut boot) = self.boot.take() else { return false };
+        while let Ok(msg) = boot.rx.try_recv() {
+            match msg {
+                BootMsg::Line(s) => boot.log.push(s),
+                BootMsg::Loaded(loaded) => {
+                    let (cache, library) = *loaded;
+                    self.cache = cache;
+                    self.library = library;
+                    if self.settings.restore_session {
+                        self.restore_session();
+                        let n = self.tabs.len();
+                        boot.log.push(format!("{} — {n}", tr("Restoring tabs")));
+                    }
+                    if self.settings.auto_check_updates {
+                        boot.log.push(tr("Checking for updates").to_string());
+                        self.settings.last_update_check = now_secs();
+                        self.check_updates();
+                    } else {
+                        boot.update_reported = true;
+                    }
+                    boot.loaded_at = Some(Instant::now());
+                }
+            }
+        }
+        if let (Some(loaded), false) = (boot.loaded_at, boot.update_reported) {
+            // Wait briefly for the update check; it keeps running in the background if slow.
+            let line = match self.update_state() {
+                UpdState::Checking if loaded.elapsed() < Duration::from_millis(2500) => None,
+                UpdState::Checking => Some(String::new()),
+                UpdState::UpToDate => Some(tr("Otodori is up to date").to_string()),
+                UpdState::Available(r) => Some(trf("{v} is available", &[("v", &r.version)])),
+                UpdState::Downloading(_) | UpdState::Installed(_) => Some(tr("Downloading…").to_string()),
+                UpdState::Failed(_) => Some(tr("Couldn't check for updates").to_string()),
+                UpdState::Idle => Some(String::new()),
+            };
+            if let Some(line) = line {
+                if !line.is_empty() {
+                    boot.log.push(line);
+                }
+                boot.update_reported = true;
+            }
+        }
+        if boot.update_reported && boot.ready_at.is_none() {
+            boot.log.push(tr("Ready").to_string());
+            boot.ready_at = Some(Instant::now());
+        }
+
+        let lines: Vec<(String, bool)> = boot.log.iter().enumerate().map(|(i, s)| (s.clone(), i + 1 == boot.log.len())).collect();
+        let t = boot.started.elapsed().as_secs_f32();
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            draw_card(ui, self.icon.as_ref(), &lines, Some(t));
+        });
+        ctx.request_repaint();
+
+        let done = boot.ready_at.is_some_and(|r| r.elapsed() > Duration::from_millis(350)) && boot.started.elapsed() > Duration::from_millis(1400);
+        if !done {
+            self.boot = Some(boot);
+            return true;
+        }
+        // Turn the card into the main window.
+        let size = egui::Vec2::from(self.window_size.unwrap_or(MAIN_SIZE));
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(640.0, 320.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if let Some(m) = monitor {
+            let pos = ((m - size) / 2.0).max(egui::vec2(0.0, 24.0));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+        }
+        if self.show_settings {
+            self.settings_shown = false;
+        }
+        false
+    }
+
+    /// About Otodori: the startup card with version and credits, in a borderless window.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let center = ctx.input(|i| i.viewport().outer_rect).map(|r| r.center());
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(tr("About Otodori"))
+            .with_inner_size(SPLASH_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true);
+        if let Some(c) = center {
+            builder = builder.with_position(c - egui::vec2(SPLASH_SIZE[0], SPLASH_SIZE[1]) / 2.0);
+        }
+        let mut close = false;
+        let icon = self.icon.clone();
+        let vid = egui::ViewportId::from_hash_of("otodori-about");
+        if !self.about_focused {
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+        }
+        let mut focused_now = None;
+        ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+            focused_now = ui.input(|i| i.viewport().focused);
+            if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+                close = true;
+            }
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let lines = vec![
+                    (trf("Version {v}", &[("v", update::VERSION)]) + "  ·  " + &platform_label(), true),
+                    (format!("github.com/{}", update::REPO), false),
+                    ("Symphonia · egui · rustfft".to_string(), false),
+                    (tr("Click anywhere to close").to_string(), false),
+                ];
+                let rect = draw_card(ui, icon.as_ref(), &lines, None);
+                if ui.interact(rect, egui::Id::unique("about-card"), egui::Sense::click()).clicked() {
+                    close = true;
+                }
+            });
+        });
+        // Close when it loses focus, like a popover.
+        match focused_now {
+            Some(true) => self.about_focused = true,
+            Some(false) if self.about_focused => close = true,
+            _ => {}
+        }
+        if close {
+            self.show_about = false;
+            self.about_focused = false;
+        }
     }
 
     fn update_state(&self) -> UpdState {
@@ -1546,10 +1793,26 @@ impl App {
         let visuals = ui.visuals().clone();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
-                    self.show_settings = true;
-                    self.settings_shown = false;
-                }
+                let gear = gear_button(ui);
+                egui::Popup::menu(&gear).show(|ui| {
+                    if ui.button(tr("Settings…")).clicked() {
+                        self.show_settings = true;
+                        self.settings_shown = false;
+                        ui.close();
+                    }
+                    if ui.button(tr("Check for Updates")).clicked() {
+                        self.show_settings = true;
+                        self.settings_shown = false;
+                        self.check_updates();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tr("About Otodori")).clicked() {
+                        self.show_about = true;
+                        self.about_focused = false;
+                        ui.close();
+                    }
+                });
                 match self.update_state() {
                     UpdState::Available(r) => {
                         let b = egui::Button::new(RichText::new(trf("Update to {v}", &[("v", &r.version)])).color(Color32::WHITE)).fill(ACCENT);
@@ -2159,14 +2422,28 @@ impl Drop for App {
         self.cache.save(true);
         self.library.save(true);
         self.save_session(true);
+        self.settings.window_size = self.window_size;
         write_config("settings.json", &self.settings);
     }
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4] // the startup card has rounded corners; panels paint their own background
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
+        if self.boot_frame(ui) {
+            return;
+        }
+        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            let s = [r.width().round(), r.height().round()];
+            if s[0] >= 640.0 && s[1] >= 320.0 {
+                self.window_size = Some(s);
+            }
+        }
         self.apply_settings(&ctx);
 
         // Files from background scans.
@@ -2638,6 +2915,7 @@ impl eframe::App for App {
             self.apply(a);
         }
         self.settings_window(&ctx);
+        self.about_window(&ctx);
         self.tag_editor(&ctx);
 
         if hovering_any {
