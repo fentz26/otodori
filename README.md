@@ -1,1 +1,1 @@
-# Otodori | song checker
+Otodori | song checker
