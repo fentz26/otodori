@@ -139,6 +139,14 @@ pub fn relaunch() {
 mod tests {
     use super::*;
 
+    /// cargo test -- --ignored live_check  (talks to GitHub)
+    #[test]
+    #[ignore]
+    fn live_check() {
+        let r = check().expect("GitHub reachable");
+        println!("latest newer than {VERSION}: {:?}", r.map(|r| r.version));
+    }
+
     #[test]
     fn versions_compare_numerically() {
         assert!(is_newer("26.2.0", "26.1.9"));
