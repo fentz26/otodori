@@ -2637,7 +2637,12 @@ impl App {
             return;
         }
         let tab = &mut self.tabs[self.active];
-        let order: Vec<u64> = tab.view.as_ref().map(|(_, items)| items.iter().map(|it| tab.rows[it.idx].uid).collect()).unwrap_or_default();
+        // The visible order from the last frame; rows removed since then are skipped.
+        let order: Vec<u64> = tab
+            .view
+            .as_ref()
+            .map(|(_, items)| items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| r.uid)).collect())
+            .unwrap_or_default();
         let pos = self.selected.and_then(|uid| order.iter().position(|u| *u == uid));
         let (down, up, esc, del, copy) = ctx.input_mut(|i| {
             (
@@ -3582,7 +3587,8 @@ impl eframe::App for App {
                 h.finish()
             };
             let cached = match tab.view.take() {
-                Some((k, v)) if k == view_key => Some(v),
+                // Reuse only if it still fits the rows (never index past a removed row).
+                Some((k, v)) if k == view_key && v.iter().all(|it| it.idx < tab.rows.len()) => Some(v),
                 _ => None,
             };
             let items: Vec<Item> = if let Some(v) = cached { v } else {
