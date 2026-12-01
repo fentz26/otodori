@@ -1,0 +1,159 @@
+//! Look and feel: two neutral greys, white/black overlays for hover and selection,
+//! hairlines only where structure needs them, and an accent colour only if the user picks one.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use eframe::egui::{self, Color32, CornerRadius, Stroke, Style, Theme};
+
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub dark: bool,
+    /// Tab strip and status bar.
+    pub chrome: Color32,
+    /// Track list, active tab.
+    pub doc: Color32,
+    /// Menus, popups, inspector cards.
+    pub raised: Color32,
+    pub border: Color32,
+    pub hair: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub faint: Color32,
+    pub hover: Color32,
+    pub selected: Color32,
+    /// Header well / subtle fills.
+    pub well: Color32,
+}
+
+pub fn pal(dark: bool) -> Pal {
+    if dark {
+        Pal {
+            dark,
+            chrome: Color32::from_rgb(0x14, 0x14, 0x15),
+            doc: Color32::from_rgb(0x0e, 0x0e, 0x0f),
+            raised: Color32::from_rgb(0x1c, 0x1c, 0x1d),
+            border: Color32::from_rgb(0x28, 0x28, 0x29),
+            hair: Color32::from_white_alpha(14),
+            text: Color32::from_rgb(0xec, 0xec, 0xec),
+            muted: Color32::from_rgb(0xa8, 0xa8, 0xa8),
+            faint: Color32::from_rgb(0x6c, 0x6c, 0x6c),
+            hover: Color32::from_white_alpha(10),
+            selected: Color32::from_white_alpha(22),
+            well: Color32::from_white_alpha(5),
+        }
+    } else {
+        Pal {
+            dark,
+            chrome: Color32::from_rgb(0xf4, 0xf4, 0xf4),
+            doc: Color32::from_rgb(0xff, 0xff, 0xff),
+            raised: Color32::from_rgb(0xff, 0xff, 0xff),
+            border: Color32::from_rgb(0xe4, 0xe4, 0xe4),
+            hair: Color32::from_black_alpha(16),
+            text: Color32::from_rgb(0x1e, 0x1e, 0x1e),
+            muted: Color32::from_rgb(0x60, 0x60, 0x60),
+            faint: Color32::from_rgb(0xa0, 0xa0, 0xa0),
+            hover: Color32::from_black_alpha(10),
+            selected: Color32::from_black_alpha(20),
+            well: Color32::from_black_alpha(6),
+        }
+    }
+}
+
+/// 0 = no accent (ink is used instead).
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_accent(c: Option<[u8; 3]>) {
+    let v = c.map_or(0, |[r, g, b]| 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+    ACCENT.store(v, Ordering::Relaxed);
+}
+
+/// The user's accent colour, or plain ink when none is chosen.
+pub fn accent(p: &Pal) -> Color32 {
+    match ACCENT.load(Ordering::Relaxed) {
+        0 => p.text,
+        v => Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8),
+    }
+}
+
+/// Muted status tints for the quality badge.
+pub fn tier_color(tier: &str, p: &Pal) -> Color32 {
+    let (dark, light) = match tier {
+        "Atmos" => ((0x7a, 0xa6, 0xd0), (0x2b, 0x67, 0xa0)),
+        "Atmos master" | "ADM" => ((0x9c, 0xc0, 0xe6), (0x1f, 0x55, 0x8c)),
+        "Hi-Res" => ((0xd9, 0xa4, 0x6c), (0xa0, 0x5c, 0x22)),
+        "DSD" => ((0xaa, 0x92, 0xd6), (0x6a, 0x4a, 0xa0)),
+        "Lossless" => ((0x6f, 0xb0, 0x8e), (0x1e, 0x75, 0x4f)),
+        _ => return p.faint,
+    };
+    let (r, g, b) = if p.dark { dark } else { light };
+    Color32::from_rgb(r, g, b)
+}
+
+/// Compatible / good.
+pub fn ok_color(p: &Pal) -> Color32 {
+    if p.dark { Color32::from_rgb(0x6f, 0xb0, 0x8e) } else { Color32::from_rgb(0x1e, 0x75, 0x4f) }
+}
+
+pub fn star_color(p: &Pal) -> Color32 {
+    if p.dark { Color32::from_rgb(0xe0, 0xb8, 0x4a) } else { Color32::from_rgb(0xb7, 0x86, 0x10) }
+}
+
+fn style(s: &mut Style, p: &Pal) {
+    s.interaction.selectable_labels = false;
+    s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    s.spacing.button_padding = egui::vec2(9.0, 3.0);
+    s.spacing.interact_size.y = 22.0;
+    s.spacing.menu_margin = egui::Margin::same(6);
+
+    let v = &mut s.visuals;
+    v.dark_mode = p.dark;
+    v.panel_fill = p.doc;
+    v.window_fill = p.raised;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = if p.dark { Color32::from_rgb(0x1a, 0x1a, 0x1b) } else { Color32::from_rgb(0xf3, 0xf3, 0xf3) };
+    v.text_edit_bg_color = Some(v.extreme_bg_color);
+    v.faint_bg_color = p.well;
+    v.code_bg_color = p.well;
+    v.striped = false;
+    v.hyperlink_color = p.muted;
+    v.weak_text_color = Some(p.faint);
+    v.selection.bg_fill = p.selected;
+    v.selection.stroke = Stroke::new(1.0, p.text);
+    v.text_cursor.stroke = Stroke::new(2.0, p.text);
+    v.slider_trailing_fill = true;
+
+    let r = CornerRadius::same(6);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.doc;
+    w.noninteractive.weak_bg_fill = p.doc;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.corner_radius = r;
+
+    let (base, hov, act) = if p.dark {
+        (Color32::from_white_alpha(12), Color32::from_white_alpha(20), Color32::from_white_alpha(28))
+    } else {
+        (Color32::from_black_alpha(10), Color32::from_black_alpha(16), Color32::from_black_alpha(24))
+    };
+    for (wv, fill, fg) in [
+        (&mut w.inactive, base, p.text),
+        (&mut w.hovered, hov, p.text),
+        (&mut w.active, act, p.text),
+        (&mut w.open, hov, p.text),
+    ] {
+        wv.weak_bg_fill = fill;
+        wv.bg_fill = fill;
+        wv.bg_stroke = Stroke::NONE;
+        wv.fg_stroke = Stroke::new(1.0, fg);
+        wv.corner_radius = r;
+        wv.expansion = 0.0;
+    }
+}
+
+/// Installs the dark and light styles; egui switches between them with the theme setting.
+pub fn install(ctx: &egui::Context) {
+    ctx.style_mut_of(Theme::Dark, |s| style(s, &pal(true)));
+    ctx.style_mut_of(Theme::Light, |s| style(s, &pal(false)));
+}

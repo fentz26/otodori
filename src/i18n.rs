@@ -83,6 +83,10 @@ fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
 
 /// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
 const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Accent", ["강조 색상", "强调色", "強調色", "アクセント"]),
+    ("Details", ["상세 정보", "详细信息", "詳細資訊", "詳細"]),
+    ("Select a track", ["트랙을 선택하세요", "选择一首曲目", "選擇一首曲目", "トラックを選択"]),
+    ("Clear tab", ["탭 비우기", "清空标签页", "清空分頁", "タブを空にする"]),
     ("Song checker", ["곡 체커", "歌曲检查器", "歌曲檢查器", "ソングチェッカー"]),
     ("Loading settings", ["설정 불러오는 중", "正在载入设置", "正在載入設定", "設定を読み込み中"]),
     ("Loading analysis cache", ["분석 캐시 불러오는 중", "正在载入分析缓存", "正在載入分析快取", "分析キャッシュを読み込み中"]),
