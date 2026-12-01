@@ -917,15 +917,25 @@ fn match_to(reference: &Eff, t: &Eff, half_double: bool, key_lock: bool) -> Matc
     Match { pct: (ratio - 1.0) * 100.0, mult, tonic, cents, compatible }
 }
 
+/// Audio quality, worst to best. Atmos streams (E-AC-3 JOC) are lossy, so they rank below
+/// lossless stereo; uncompressed Atmos / ADM masters rank highest.
 fn tier_rank(tier: &str) -> f32 {
     match tier {
         "Lossy" => 0.0,
-        "Lossless" => 1.0,
-        "Hi-Res" => 2.0,
-        "DSD" => 2.5,
-        "ADM" | "Atmos" => 3.0,
-        _ => 4.0,
+        "Atmos" => 1.0,
+        "Lossless" => 2.0,
+        "Hi-Res" => 3.0,
+        "DSD" => 4.0,
+        "ADM" | "Atmos master" => 5.0,
+        _ => -1.0,
     }
+}
+
+/// Quality sort key: tier, then bit depth, sample rate and bitrate within the tier.
+fn quality_key(a: &Analysis) -> Vec<f32> {
+    let q = qparts(&a.quality);
+    let rate = leading_num(q.rate) * if q.rate.ends_with("MHz") { 1000.0 } else { 1.0 };
+    vec![tier_rank(&a.tier), leading_num(q.bits), rate, leading_num(q.bitrate)]
 }
 
 fn tier_color(tier: &str, weak: Color32) -> Color32 {
@@ -941,6 +951,8 @@ fn tier_color(tier: &str, weak: Color32) -> Color32 {
 enum SortVal {
     Num(f32),
     Text(String),
+    /// Compared element by element.
+    Nums(Vec<f32>),
 }
 
 /// One visible row: index into the tab's rows plus its derived values.
@@ -985,7 +997,7 @@ fn sort_val(col: Col, row: &Row, item: &Item) -> Option<SortVal> {
         }
         Col::Length => Num(a.duration),
         Col::Rating => Num(item.rating as f32),
-        Col::Quality => Num(tier_rank(&a.tier)),
+        Col::Quality => SortVal::Nums(quality_key(a)),
         Col::Format => Text(a.quality.to_lowercase()),
         Col::Title => Text(fold(&a.title)),
         Col::Artist => Text(fold(&a.artist)),
@@ -2452,6 +2464,9 @@ impl eframe::App for App {
                             let o = match (a, b) {
                                 (SortVal::Num(x), SortVal::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
                                 (SortVal::Text(x), SortVal::Text(y)) => x.cmp(y),
+                                (SortVal::Nums(x), SortVal::Nums(y)) => {
+                                    x.iter().zip(y).map(|(a, b)| a.partial_cmp(b).unwrap_or(Ordering::Equal)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+                                }
                                 _ => Ordering::Equal,
                             };
                             if asc { o } else { o.reverse() }
@@ -3020,6 +3035,18 @@ mod tests {
         assert_eq!(s.key_name(8, true), "Abm");
         let s = Settings { spelling: Spelling::Sharps, ..Settings::default() };
         assert_eq!(s.key_name(3, false), "D#");
+    }
+
+    #[test]
+    fn quality_ranks_lossy_to_masters() {
+        let order = ["Lossy", "Atmos", "Lossless", "Hi-Res", "DSD", "Atmos master"];
+        assert!(order.windows(2).all(|w| tier_rank(w[0]) < tier_rank(w[1])));
+        let mut a = analysis(120.0);
+        a.tier = "Hi-Res".into();
+        a.quality = "FLAC · 96 kHz · 24-bit · stereo · 3200 kbps".into();
+        let mut b = a.clone();
+        b.quality = "FLAC · 48 kHz · 24-bit · stereo · 1600 kbps".into();
+        assert!(quality_key(&a) > quality_key(&b));
     }
 
     #[test]
