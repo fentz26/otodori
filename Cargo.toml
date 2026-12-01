@@ -1,0 +1,33 @@
+[package]
+name = "otodori"
+# Calendar versioning: YY.MINOR.PATCH
+version = "26.1.0"
+edition = "2021"
+description = "Otodori: a song checker for DJs. Drag in tracks to see BPM, key, Camelot, quality and Dolby Atmos info."
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/fentz26/otodori"
+readme = "README.md"
+keywords = ["bpm", "key-detection", "dj", "audio", "camelot"]
+categories = ["multimedia::audio"]
+
+[dependencies]
+chardetng = "1.0.0"
+eframe = "0.37"
+egui_extras = "0.37"
+encoding_rs = "0.8.44"
+rustfft = "6.4"
+self-replace = "1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+symphonia = { version = "0.6", features = ["all"] }
+unicode-normalization = "0.1.26"
+ureq = { version = "3.5", features = ["json"] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

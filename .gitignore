@@ -1,0 +1,5 @@
+/target
+/dist
+._*
+.DS_Store
+*.tmp
