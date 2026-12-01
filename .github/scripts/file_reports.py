@@ -65,8 +65,7 @@ def looks_like_spam(msg, crash):
     if crash:
         return False
     body = msg.strip()
-    if len(re.sub(r"\s", "", body)) < 4:
-        return True
+    # An empty message is fine: one-click reports carry only system details.
     if len(re.findall(r"https?://", body)) > 2:
         return True
     if re.search(r"(.)\1{60,}", body):
@@ -147,7 +146,7 @@ def main():
         if crash and m:
             title = "Crash at " + m.group(1)
         else:
-            title = (first[:70] + ("…" if len(first) > 70 else "")) or "Problem report"
+            title = (first[:70] + ("…" if len(first) > 70 else "")) or f"Problem report ({p.get('os', '?')}, {p.get('version', '?')})"
         labels = ["from-app", "needs-triage", "crash" if crash else "bug"]
         for key, label in (("mac", "os:macos"), ("win", "os:windows"), ("linux", "os:linux")):
             if key in os_name:

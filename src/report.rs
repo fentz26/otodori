@@ -42,7 +42,7 @@ pub fn send(r: &Report) -> Result<(), String> {
     let payload = serde_json::json!({
         "kind": if r.crash.is_some() { "crash" } else { "report" },
         "message": r.message.chars().take(4000).collect::<String>(),
-        "crash": r.crash.as_deref().map(|c| c.chars().take(6000).collect::<String>()),
+        "crash": r.crash.as_deref().map(|c| scrub(c).chars().take(6000).collect::<String>()),
         "diagnostics": r.diagnostics,
         "os": std::env::consts::OS,
         "version": crate::update::VERSION,
@@ -84,4 +84,48 @@ fn chrono_like_now() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// Takes paths out of a crash log (they can name the user and their files); keeps
+/// Otodori's own source locations like `src/main.rs:12:3`, which are what's useful.
+pub fn scrub(text: &str) -> String {
+    let mut s = text.to_string();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 1) {
+            s = s.replace(&home, "~");
+        }
+    }
+    s.lines()
+        .map(|line| {
+            line.split(' ')
+                .map(|w| {
+                    let bare = w.trim_matches(|c: char| "\"'`()[]{}<>,:;".contains(c));
+                    let pathy = bare.contains('/') || bare.contains('\\');
+                    if pathy && !bare.starts_with("src/") && !bare.starts_with("src\\") {
+                        // Library source locations keep just the file; anything else becomes <path>.
+                        if bare.contains(".cargo") || bare.contains("rustc") {
+                            w.replace(bare, bare.rsplit(['/', '\\']).next().unwrap_or(""))
+                        } else {
+                            w.replace(bare, "<path>")
+                        }
+                    } else {
+                        w.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scrub_keeps_source_drops_paths() {
+        let s = super::scrub("panicked at src/main.rs:12:3:\nno such file \"/Volumes/Music/My Song.flac\" in /Users/bob/x");
+        assert!(s.contains("src/main.rs:12:3"));
+        assert!(!s.contains("/Volumes/Music"));
+        assert!(!s.contains("/Users/bob"));
+    }
 }

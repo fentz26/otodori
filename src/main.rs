@@ -4,6 +4,7 @@
 
 mod analyze;
 mod i18n;
+mod art;
 mod report;
 mod theme;
 mod update;
@@ -331,6 +332,15 @@ mod menubar {
         })));
         menu
     }
+}
+
+#[derive(Default)]
+struct ArtView {
+    /// The file the art below belongs to.
+    path: Option<PathBuf>,
+    loading: Option<mpsc::Receiver<(Option<egui::ColorImage>, Option<PathBuf>)>>,
+    texture: Option<egui::TextureHandle>,
+    motion: Option<art::Motion>,
 }
 
 fn form_focused(f: &Option<ReportForm>) -> bool {
@@ -865,6 +875,8 @@ struct Settings {
     advanced: bool,
     /// Anonymous id sent with problem reports, so one person's reports can be grouped.
     install_id: String,
+    /// Play Apple Music motion artwork when an album folder has it.
+    motion_art: bool,
     /// When reports were last sent (Unix seconds), to keep it to a few an hour.
     report_times: Vec<u64>,
     auto_check_updates: bool,
@@ -892,6 +904,7 @@ impl Default for Settings {
             columns_version: 0,
             advanced: false,
             install_id: String::new(),
+            motion_art: true,
             report_times: Vec::new(),
             auto_check_updates: true,
             auto_install_updates: true,
@@ -1599,6 +1612,10 @@ struct App {
     crash: Option<String>,
     report: Option<ReportForm>,
     report_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    /// A short message for the status bar, e.g. after a one-click report.
+    notice: Arc<Mutex<Option<(&'static str, Instant)>>>,
+    /// Cover art for the selected track.
+    art: ArtView,
     focus_search: bool,
     /// Row shown in the inspector.
     selected: Option<u64>,
@@ -1693,6 +1710,8 @@ impl App {
             crash,
             report: None,
             report_rx: None,
+            notice: Arc::new(Mutex::new(None)),
+            art: ArtView::default(),
             focus_search: false,
             selected: None,
             inspector_open: false,
@@ -2438,8 +2457,7 @@ impl App {
         let mut builder = egui::ViewportBuilder::default()
             .with_title(tr("Settings"))
             .with_inner_size(SIZE)
-            .with_min_inner_size([640.0, 440.0])
-            .with_max_inner_size([980.0, 720.0])
+            .with_resizable(false)
             .with_minimize_button(false)
             .with_maximize_button(false);
         if let Some(p) = self.settings_pos {
@@ -2498,19 +2516,17 @@ impl App {
             .exact_size(190.0)
             .resizable(false)
             .show(ui, |ui| {
-                let about = self.settings_section == 5;
-                if !about {
-                    // The About page shows the logo itself; never two at once.
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        if let Some(mark) = &self.mark {
-                            ui.add(egui::Image::new((mark.id(), egui::vec2(18.0, 18.0))).tint(pal.text));
-                        }
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(APP_NAME).font(theme::medium(14.0)).color(pal.text));
-                    });
-                } else {
-                    ui.add_space(20.0);
+                // The name row always takes the same room, so the list never moves; on About,
+                // where the page shows the logo itself, it's left empty (never two logos at once).
+                let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                if self.settings_section != 5 {
+                    let x = row.left() + 6.0;
+                    if let Some(mark) = &self.mark {
+                        egui::Image::new((mark.id(), egui::vec2(18.0, 18.0)))
+                            .tint(pal.text)
+                            .paint_at(ui, egui::Rect::from_center_size(egui::pos2(x + 9.0, row.center().y), egui::vec2(18.0, 18.0)));
+                    }
+                    ui.painter().text(egui::pos2(x + 26.0, row.center().y), egui::Align2::LEFT_CENTER, APP_NAME, theme::medium(14.0), pal.text);
                 }
                 // The section list sits in the middle of the column's height.
                 let list_h = SECTIONS.len() as f32 * 32.0;
@@ -2545,8 +2561,10 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 28, right: 28, top: top + 2, bottom: 20 }))
             .show(ui, |ui| {
+                let content_w = ui.available_width().min(560.0);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.set_max_width(560.0);
+                    // A cap, never wider than the space there is.
+                    ui.set_max_width(content_w);
                     if section == 5 {
                         // About: the mark and name, the version, and what to do when something's wrong.
                         ui.add_space(24.0);
@@ -2598,6 +2616,10 @@ impl App {
                         1 => {
                             setting_row(ui, &pal, tr("Theme"), tr("Follow the system, or always light or dark"), |ui| {
                                 segmented(ui, &pal, &mut s.theme, &[(ThemeChoice::System, tr("System")), (ThemeChoice::Dark, tr("Dark")), (ThemeChoice::Light, tr("Light"))]);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Motion artwork"), tr("Play animated covers from Apple Music downloads. Needs ffmpeg."), |ui| {
+                                switch(ui, &pal, &mut s.motion_art);
                             });
                             rule(ui, &pal);
                             setting_row(ui, &pal, tr("Accent"), tr("Colour for active filters and highlights"), |ui| {
@@ -2987,7 +3009,7 @@ impl App {
                     }
                     ui.label(RichText::new(tr("Report a problem")).font(theme::medium(17.0)).color(pal.text));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(tr("Reports are posted publicly so fixes can be tracked. Please don't include personal details.")).size(12.0).color(pal.muted));
+                    ui.label(RichText::new(tr("System details are sent with it, without file names. Reports are public, so leave out personal details.")).size(12.0).color(pal.muted));
                     ui.add_space(14.0);
                     match form.state.clone() {
                         ReportState::Sent => {
@@ -3004,7 +3026,7 @@ impl App {
                             let sending = matches!(state, ReportState::Sending);
                             let r = ui.add_sized(
                                 [ui.available_width(), 150.0],
-                                egui::TextEdit::multiline(&mut form.message).hint_text(tr("What happened? What were you doing?")).margin(egui::Margin::same(10)),
+                                egui::TextEdit::multiline(&mut form.message).hint_text(tr("What happened? (optional)")).margin(egui::Margin::same(10)),
                             );
                             if !form.focused {
                                 r.request_focus();
@@ -3036,7 +3058,7 @@ impl App {
                                 ui.add_space(6.0);
                             }
                             ui.horizontal(|ui| {
-                                let ok = form.message.trim().chars().count() >= 5 || (form.include_crash && crash.is_some());
+                                let ok = true;
                                 let label = if sending { tr("Sending…") } else { tr("Send") };
                                 if ui.add_enabled(ok && !sending && !limited, egui::Button::new(label).min_size(egui::vec2(90.0, 28.0))).clicked() {
                                     send = true;
@@ -3108,7 +3130,7 @@ impl App {
                     let meta = |s: String| RichText::new(s).size(11.5).color(pal.muted);
                     if self.crash.is_some() {
                         ui.label(RichText::new(tr("Otodori closed unexpectedly last time")).size(11.5).color(theme::tier_color("Hi-Res", pal)));
-                        if ui.add(egui::Label::new(RichText::new(tr("Report")).size(11.5).color(pal.text).underline()).sense(egui::Sense::click())).clicked() {
+                        if ui.add(egui::Label::new(RichText::new(tr("Send report")).size(11.5).color(pal.text).underline()).sense(egui::Sense::click())).on_hover_text(tr("Sends the crash log and system details. No file names.")).clicked() {
                             crash_report = true;
                         }
                         if ui.add(egui::Label::new(RichText::new(tr("Dismiss")).size(11.5).color(pal.muted)).sense(egui::Sense::click())).clicked() {
@@ -3116,7 +3138,12 @@ impl App {
                         }
                         ui.add_space(12.0);
                     }
+                    ui.label(RichText::new(APP_NAME).size(11.5).color(pal.muted));
+                    let bar = || RichText::new("|").size(11.5).color(pal.faint);
+                    ui.label(bar());
+                    ui.label(meta(short_version()));
                     if total > 0 {
+                        ui.label(bar());
                         let (shown, bytes) = tab.shown;
                         let size = fmt_size(bytes);
                         let text = if shown == total {
@@ -3125,6 +3152,12 @@ impl App {
                             trf("{shown} of {total} tracks · {size}", &[("shown", &group_thousands(shown)), ("total", &group_thousands(total)), ("size", &size)])
                         };
                         ui.label(meta(text));
+                    }
+                    let notice = *self.notice.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((text, at)) = notice.filter(|(_, at)| at.elapsed() < Duration::from_secs(6)) {
+                        ui.label(bar());
+                        ui.label(meta(text.to_string()));
+                        ui.ctx().request_repaint_after(Duration::from_secs(6).saturating_sub(at.elapsed()));
                     }
                     if tab.scanning > 0 {
                         ui.label(meta(tr("Scanning…").to_string()));
@@ -3162,9 +3195,23 @@ impl App {
             self.inspector_open = !self.inspector_open;
         }
         if crash_report {
-            // The form attaches the crash log; it's cleared once the report is sent.
+            // One click: the crash log and diagnostics go as they are, nothing to write.
+            let r = report::Report {
+                message: String::new(),
+                crash: self.crash.take(),
+                diagnostics: diagnostics(self),
+                install_id: self.settings.install_id.clone(),
+            };
             let ctx = ui.ctx().clone();
-            self.command(Cmd::ReportProblem, &ctx);
+            let note = self.notice.clone();
+            std::thread::spawn(move || {
+                let ok = report::send(&r).is_ok();
+                *note.lock().unwrap_or_else(|e| e.into_inner()) = Some((if ok { tr("Report sent — thank you") } else { tr("Couldn't send the report") }, Instant::now()));
+                ctx.request_repaint();
+            });
+            if let Some(d) = config_dir() {
+                let _ = std::fs::remove_file(d.join("crash.log"));
+            }
         }
         if crash_dismiss {
             self.crash = None;
@@ -3183,9 +3230,45 @@ impl App {
 
     /// Everything about the selected track, for when a quick look isn't enough.
     /// One spacing scale throughout: 20 between sections, 8 between rows, labels in a 92 px column.
+    /// Loads the selected track's cover off the UI thread, and keeps motion artwork playing.
+    fn update_art(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        if self.art.path != path {
+            self.art = ArtView { path: path.clone(), ..Default::default() };
+            if let Some(p) = path {
+                let (tx, rx) = mpsc::channel();
+                let ctx2 = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send((art::still(&p), art::motion_file(&p)));
+                    ctx2.request_repaint();
+                });
+                self.art.loading = Some(rx);
+            }
+        }
+        if let Some(rx) = &self.art.loading {
+            if let Ok((still, motion)) = rx.try_recv() {
+                self.art.loading = None;
+                if let Some(img) = still {
+                    self.art.texture = Some(ctx.load_texture("cover-art", img, egui::TextureOptions::LINEAR));
+                }
+                if self.settings.motion_art {
+                    self.art.motion = motion.and_then(|m| art::Motion::start(m, ctx.clone()));
+                }
+            }
+        }
+        if let Some(frame) = self.art.motion.as_ref().and_then(|m| m.take()) {
+            match &mut self.art.texture {
+                Some(t) => t.set(frame, egui::TextureOptions::LINEAR),
+                None => self.art.texture = Some(ctx.load_texture("cover-art", frame, egui::TextureOptions::LINEAR)),
+            }
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui, pal: &theme::Pal, action: &mut Option<Action>) {
         const SECTION: f32 = 20.0;
         const LABEL_W: f32 = 92.0;
+        let selected_path = self.selected.and_then(|uid| self.tabs[self.active].rows.iter().find(|r| r.uid == uid)).map(|r| r.path.clone());
+        self.update_art(&ui.ctx().clone(), selected_path);
+        let cover = self.art.texture.clone();
         let tab = &self.tabs[self.active];
         let Some(row) = self.selected.and_then(|uid| tab.rows.iter().find(|r| r.uid == uid)).cloned() else { return };
         let user = self.library.get(&row.path);
@@ -3217,6 +3300,12 @@ impl App {
                         });
                     };
 
+                    // The cover, full width, as in a music app.
+                    if let Some(tex) = &cover {
+                        let w = ui.available_width();
+                        ui.add(egui::Image::new((tex.id(), egui::vec2(w, w))).corner_radius(10.0));
+                        ui.add_space(16.0);
+                    }
                     // Title and artist
                     let title = a.map_or(row.name.as_str(), |a| a.title.as_str());
                     ui.add(egui::Label::new(RichText::new(title).font(theme::medium(15.0)).color(pal.text)).wrap());
@@ -3605,6 +3694,9 @@ impl eframe::App for App {
         self.status_bar(ui, &pal);
         if self.inspector_open && self.selected.is_some() {
             self.inspector(ui, &pal, &mut action);
+        } else if self.art.path.is_some() {
+            // Panel closed: drop the cover and stop any motion artwork.
+            self.art = ArtView::default();
         }
         let mut new_selection: Option<u64> = None;
         let mut open_inspector = false;
@@ -4485,7 +4577,7 @@ fn card(ui: &mut egui::Ui, pal: &theme::Pal, content: impl FnOnce(&mut egui::Ui)
 fn setting_row(ui: &mut egui::Ui, pal: &theme::Pal, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(54.0);
-        let w = (ui.available_width() - 260.0).max(180.0);
+        let w = (ui.available_width() - 220.0).max(120.0);
         ui.vertical(|ui| {
             ui.set_width(w);
             ui.add_space(9.0);

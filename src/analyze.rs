@@ -319,6 +319,26 @@ fn push_tags(out: &mut Vec<String>, s: &str) {
     }
 }
 
+/// The picture embedded in the file, front cover first.
+pub fn embedded_art(path: &Path) -> Option<Vec<u8>> {
+    use symphonia::core::meta::StandardVisualKey;
+    let src = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).ok()?;
+    let mut md = format.metadata();
+    let rev = md.skip_to_latest()?;
+    let visuals: Vec<_> = rev.media.visuals.iter().chain(rev.per_track.iter().flat_map(|t| t.metadata.visuals.iter())).collect();
+    visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first())
+        .map(|v| v.data.to_vec())
+}
+
 /// Title, artist, album, rating and genre-style tags, falling back to "Artist - Title" in the file name.
 pub fn read_meta(path: &Path) -> Meta {
     use symphonia::core::meta::RawValue;
@@ -665,6 +685,13 @@ fn probe_mp4(f: &mut std::fs::File, len: u64) -> Option<Mp4Audio> {
 }
 
 /// Decodes via an ffmpeg binary, for codecs Symphonia has no decoder for.
+/// An ffmpeg binary, if one is installed.
+pub fn ffmpeg_bin() -> Option<&'static str> {
+    ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "ffmpeg"]
+        .into_iter()
+        .find(|b| std::process::Command::new(b).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()))
+}
+
 fn decode_ffmpeg(path: &Path, container: Option<&Container>) -> Result<Decoded, String> {
     const RATE: u32 = 11025;
     let mut out = None;

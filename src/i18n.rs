@@ -83,6 +83,14 @@ fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
 
 /// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
 const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Send report", ["보고서 보내기", "发送报告", "傳送報告", "レポートを送信"]),
+    ("Sends the crash log and system details. No file names.", ["충돌 로그와 시스템 정보를 보냅니다. 파일 이름은 포함되지 않습니다.", "发送崩溃日志和系统信息，不含文件名。", "傳送當機記錄與系統資訊，不含檔名。", "クラッシュログとシステム情報を送信します。ファイル名は含まれません。"]),
+    ("Report sent — thank you", ["보고서를 보냈습니다 — 감사합니다", "报告已发送 — 谢谢", "回報已送出 — 謝謝", "レポートを送信しました — ありがとうございます"]),
+    ("Couldn't send the report", ["보고서를 보내지 못했습니다", "无法发送报告", "無法傳送回報", "レポートを送信できませんでした"]),
+    ("What happened? (optional)", ["무슨 일이 있었나요? (선택)", "发生了什么？（可选）", "發生了什麼？（選填）", "何が起きましたか？（任意）"]),
+    ("System details are sent with it, without file names. Reports are public, so leave out personal details.", ["시스템 정보가 함께 전송되며 파일 이름은 포함되지 않습니다. 신고는 공개되므로 개인 정보는 적지 마세요.", "会一并发送系统信息，不含文件名。报告是公开的，请勿填写个人信息。", "會一併傳送系統資訊，不含檔名。回報是公開的，請勿填寫個人資訊。", "システム情報も送信されます（ファイル名は含みません）。報告は公開されるため、個人情報は書かないでください。"]),
+    ("Motion artwork", ["모션 아트워크", "动态封面", "動態封面", "モーションアートワーク"]),
+    ("Play animated covers from Apple Music downloads. Needs ffmpeg.", ["Apple Music 다운로드의 움직이는 커버를 재생합니다. ffmpeg가 필요합니다.", "播放 Apple Music 下载中的动态封面，需要 ffmpeg。", "播放 Apple Music 下載中的動態封面，需要 ffmpeg。", "Apple Music のダウンロードにある動くカバーを再生します。ffmpeg が必要です。"]),
     ("Display", ["표시", "显示", "顯示", "表示"]),
     ("Search tags", ["태그 검색", "搜索标签", "搜尋標籤", "タグを検索"]),
     ("No matching tags", ["일치하는 태그 없음", "没有匹配的标签", "沒有符合的標籤", "一致するタグはありません"]),

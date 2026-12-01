@@ -138,7 +138,8 @@ fn style(s: &mut Style, p: &Pal) {
     v.hyperlink_color = p.muted;
     v.weak_text_color = Some(p.faint);
     v.selection.bg_fill = p.selected;
-    v.selection.stroke = Stroke::new(1.0, p.text);
+    // Focused text boxes get a quiet outline, not a white one.
+    v.selection.stroke = Stroke::new(1.0, p.faint);
     v.text_cursor.stroke = Stroke::new(2.0, p.text);
     v.slider_trailing_fill = true;
 

@@ -2010,6 +2010,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2863,6 +2865,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "encoding_rs",
+ "image",
  "libc",
  "muda",
  "objc2 0.6.5",
