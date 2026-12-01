@@ -1,0 +1,26 @@
+name: Label issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Label by system
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.issue.body }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          shopt -s nocasematch
+          labels=()
+          [[ "$BODY" =~ (macos|darwin) ]] && labels+=("os:macos")
+          [[ "$BODY" =~ windows ]] && labels+=("os:windows")
+          [[ "$BODY" =~ linux ]] && labels+=("os:linux")
+          [[ "$BODY" =~ (panicked|crash) ]] && labels+=("crash")
+          for l in "${labels[@]}"; do gh issue edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$l"; done

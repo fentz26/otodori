@@ -1,0 +1,29 @@
+name: In-app reports
+
+# Reports sent from Otodori (Settings → About → Report a problem) land in Hook0;
+# this files them as issues. The token here can only read this app's events.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: in-app-reports
+  cancel-in-progress: false
+
+jobs:
+  file:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: File new reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOOK0_READ_TOKEN: ${{ secrets.HOOK0_READ_TOKEN }}
+          HOOK0_APP_ID: ${{ vars.HOOK0_APP_ID }}
+          HOOK0_SINCE: ${{ vars.HOOK0_SINCE }}
+        run: python3 .github/scripts/file_reports.py

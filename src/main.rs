@@ -4,6 +4,7 @@
 
 mod analyze;
 mod i18n;
+mod report;
 mod theme;
 mod update;
 
@@ -332,6 +333,29 @@ mod menubar {
     }
 }
 
+fn form_focused(f: &Option<ReportForm>) -> bool {
+    f.as_ref().is_some_and(|f| f.focused)
+}
+
+fn r_has_crash(f: &Option<ReportForm>) -> bool {
+    f.as_ref().is_some_and(|f| f.include_crash)
+}
+
+struct ReportForm {
+    message: String,
+    include_crash: bool,
+    state: ReportState,
+    focused: bool,
+}
+
+#[derive(Clone)]
+enum ReportState {
+    Editing,
+    Sending,
+    Sent,
+    Failed(String),
+}
+
 /// Anonymous facts for a problem report: no file names, paths or tags.
 fn diagnostics(app: &App) -> String {
     let tracks: usize = app.tabs.iter().map(|t| t.rows.len()).sum();
@@ -377,6 +401,36 @@ fn install_crash_log() {
         }
         previous(info);
     }));
+}
+
+/// The app's name in the macOS menu bar, even when run as a bare binary.
+#[cfg(target_os = "macos")]
+fn set_process_name() {
+    use objc2_foundation::{NSProcessInfo, NSString};
+    NSProcessInfo::processInfo().setProcessName(&NSString::from_str(APP_NAME));
+}
+
+/// Small windows (Settings, Report) keep only their close button.
+#[cfg(target_os = "macos")]
+fn keep_only_close_button(title: &str) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowButton};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    for window in app.windows().iter() {
+        if window.title().to_string() == title {
+            for b in [NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+                if let Some(button) = window.standardWindowButton(b) {
+                    button.setHidden(true);
+                }
+            }
+        }
+    }
+}
+
+/// "26.1" for 26.1.0, "26.1.2" otherwise.
+fn short_version() -> String {
+    update::VERSION.strip_suffix(".0").unwrap_or(update::VERSION).to_string()
 }
 
 /// Shows or hides the macOS window buttons (close, minimise, zoom).
@@ -460,6 +514,8 @@ fn main() -> eframe::Result {
 
     migrate_config_dir();
     install_crash_log();
+    #[cfg(target_os = "macos")]
+    set_process_name();
     // The window opens as the startup card (no window buttons) and becomes the main window once loaded.
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
@@ -807,6 +863,10 @@ struct Settings {
     columns_version: u32,
     /// Loudness, true peak, lossless check and confidence.
     advanced: bool,
+    /// Anonymous id sent with problem reports, so one person's reports can be grouped.
+    install_id: String,
+    /// When reports were last sent (Unix seconds), to keep it to a few an hour.
+    report_times: Vec<u64>,
     auto_check_updates: bool,
     auto_install_updates: bool,
     /// Unix seconds of the last automatic update check.
@@ -831,6 +891,8 @@ impl Default for Settings {
             inspector_open: false,
             columns_version: 0,
             advanced: false,
+            install_id: String::new(),
+            report_times: Vec::new(),
             auto_check_updates: true,
             auto_install_updates: true,
             last_update_check: 0,
@@ -881,6 +943,9 @@ impl Settings {
             s.columns = COLS.iter().filter(|c| !c.2.is_empty() && c.3).map(|c| c.2.to_string()).collect();
             s.known_columns = COLS.iter().filter(|c| !c.2.is_empty()).map(|c| c.2.to_string()).collect();
             s.columns_version = 2;
+        }
+        if s.install_id.is_empty() {
+            s.install_id = report::new_install_id();
         }
         s.zoom = s.zoom.clamp(0.6, 2.0);
         s
@@ -981,7 +1046,7 @@ const COLS: [(Col, &str, &str, bool, f32); 29] = [
     (Col::Key, "Key", "key", true, 52.0),
     (Col::Camelot, "Camelot", "camelot", true, 70.0),
     (Col::Shift, "Tempo Δ", "", true, 80.0),
-    (Col::KeyAt, "Key after", "", true, 110.0),
+    (Col::KeyAt, "Match", "", true, 130.0),
     (Col::Length, "Length", "length", true, 60.0),
     (Col::Quality, "Quality", "quality", true, 120.0),
     (Col::Star, "★", "star", false, 26.0),
@@ -1045,6 +1110,8 @@ struct Row {
 struct Tab {
     /// Stable identity while tabs are reordered.
     id: u64,
+    /// When the tab was opened, for its opening animation.
+    born: Instant,
     name: String,
     color: Option<[u8; 3]>,
     rows: Vec<Row>,
@@ -1073,8 +1140,10 @@ struct Tab {
     scanning: usize,
     /// Filtered + sorted rows, reused until something they depend on changes.
     view: Option<(u64, Vec<Item>)>,
-    /// Every tag used in this tab, by data generation.
-    tag_cache: Option<(u64, Vec<String>)>,
+    /// Every tag used in this tab with how many tracks carry it, by data generation.
+    tag_cache: Option<(u64, Vec<(String, usize)>)>,
+    /// Text typed into the Tags filter's search box.
+    tag_query: String,
     /// Camelot keys to show (empty = all), worked out from the key picker below.
     key_filter: Vec<(u8, char)>,
     /// Key picker: tonic (0 = C) and mode, sharps or flats, and whether to add harmonic neighbours.
@@ -1094,6 +1163,7 @@ impl Tab {
     fn new(name: String) -> Self {
         Self {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            born: Instant::now(),
             name,
             color: None,
             rows: Vec::new(),
@@ -1115,6 +1185,7 @@ impl Tab {
             scanning: 0,
             view: None,
             tag_cache: None,
+            tag_query: String::new(),
             key_filter: Vec::new(),
             key_pick: None,
             key_minor: true,
@@ -1165,6 +1236,38 @@ struct Match {
     tonic: u8,
     cents: f32,
     compatible: bool,
+    /// How the shifted key sits against the reference on the Camelot wheel.
+    relation: Relation,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Relation {
+    Same,
+    Up,
+    Down,
+    Relative,
+    Clash,
+}
+
+impl Relation {
+    fn rank(self) -> u8 {
+        match self {
+            Relation::Same => 0,
+            Relation::Up | Relation::Down => 1,
+            Relation::Relative => 2,
+            Relation::Clash => 3,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Relation::Same => tr("Same key"),
+            Relation::Up => tr("+1 energy"),
+            Relation::Down => tr("−1 energy"),
+            Relation::Relative => tr("Relative"),
+            Relation::Clash => tr("Key clash"),
+        }
+    }
 }
 
 fn shift_key(tonic: u8, semis: f32) -> (u8, f32) {
@@ -1194,7 +1297,14 @@ fn match_to(reference: &Eff, t: &Eff, half_double: bool, key_lock: bool) -> Matc
     let (n2, l2) = camelot(reference.tonic, reference.minor);
     let step = (n1 as i32 - n2 as i32).rem_euclid(12);
     let compatible = n1 == n2 || (l1 == l2 && (step == 1 || step == 11));
-    Match { pct: (ratio - 1.0) * 100.0, mult, tonic, cents, compatible }
+    let relation = match (n1 == n2, l1 == l2, step) {
+        (true, true, _) => Relation::Same,
+        (true, false, _) => Relation::Relative,
+        (false, true, 1) => Relation::Up,
+        (false, true, 11) => Relation::Down,
+        _ => Relation::Clash,
+    };
+    Match { pct: (ratio - 1.0) * 100.0, mult, tonic, cents, compatible, relation }
 }
 
 /// Audio quality, worst to best. Atmos streams (E-AC-3 JOC) are lossy, so they rank below
@@ -1487,11 +1597,14 @@ struct App {
     _menu: Option<muda::Menu>,
     /// A previous run crashed: its report text.
     crash: Option<String>,
+    report: Option<ReportForm>,
+    report_rx: Option<mpsc::Receiver<Result<(), String>>>,
     focus_search: bool,
     /// Row shown in the inspector.
     selected: Option<u64>,
     inspector_open: bool,
     settings_section: usize,
+    settings_pos: Option<egui::Pos2>,
 }
 
 /// Files found by a background folder scan: (path, size, mtime in ns).
@@ -1504,7 +1617,7 @@ impl App {
     fn new(ctx: egui::Context) -> Self {
         let mut settings = Settings::load();
         if !OFFICIAL_BUILD {
-            settings.auto_check_updates = false;
+            // Source builds are told about new versions but never replace themselves.
             settings.auto_install_updates = false;
         }
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -1578,10 +1691,13 @@ impl App {
             _menu: Some(menubar::install(ctx.clone(), cmd_tx.clone())),
             cmd_rx,
             crash,
+            report: None,
+            report_rx: None,
             focus_search: false,
             selected: None,
             inspector_open: false,
             settings_section: 0,
+            settings_pos: None,
         };
         if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
@@ -1740,6 +1856,11 @@ impl App {
     }
 
     fn install_update(&mut self, r: update::Release) {
+        if !OFFICIAL_BUILD {
+            // A source build never swaps itself out; show the release instead.
+            self.ctx.open_url(egui::OpenUrl::new_tab(r.page));
+            return;
+        }
         let (state, progress, ctx) = (self.update.clone(), self.update_progress.clone(), self.ctx.clone());
         *state.lock().unwrap() = UpdState::Downloading(r.asset.as_ref().map_or(0, |a| a.1));
         std::thread::spawn(move || {
@@ -1892,6 +2013,8 @@ impl App {
         self.tabs.clear();
         for st in s.tabs {
             let i = self.new_tab(st.name);
+            // Restored tabs are simply there; only new ones animate in.
+            self.tabs[i].born = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
             let t = &mut self.tabs[i];
             (t.color, t.speed, t.key_lock) = (st.color, st.speed, st.key_lock);
             let paths: Vec<PathBuf> = st.paths.iter().map(PathBuf::from).collect();
@@ -2207,20 +2330,27 @@ impl App {
         let text_color = if is_active { pal.text } else { pal.muted };
 
         // Long names are cut with "…"; the full name is in the tooltip.
-        let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), egui::FontId::proportional(13.5), text_color);
+        let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), egui::FontId::proportional(14.0), text_color);
         job.wrap = egui::text::TextWrapping { max_width: 170.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let name_g = ui.painter().layout_job(job);
         let count_g = ui.painter().layout_no_wrap(compact_count(tab.rows.len()), egui::FontId::proportional(11.5), text_color.gamma_multiply(0.65));
         let slot_w = count_g.size().x.max(14.0);
         let dot_w = if dot.is_some() { 14.0 } else { 0.0 };
         // 27 px tall from 3 px down: centred on the traffic lights (16 px from the window's top).
-        let (pad, gap, h) = (12.0, 6.0, 27.0);
-        let width = pad + dot_w + name_g.size().x + gap + slot_w + 8.0;
+        let (pad, gap, h) = (14.0, 8.0, 27.0);
+        // New tabs grow in over 180 ms.
+        let t = (tab.born.elapsed().as_secs_f32() / 0.18).min(1.0);
+        let grow = 1.0 - (1.0 - t).powi(3);
+        if t < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let width = (pad + dot_w + name_g.size().x + gap + slot_w + 8.0) * grow;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click_and_drag());
         let hovered = (resp.hovered() || resp.context_menu_opened()) && self.drag_tab.is_none();
         let fill = if hovered && !is_active { pal.hover } else { fill };
         let fill = if dragging { pal.selected } else { fill };
         let painter = ui.painter_at(rect.expand(1.0));
+        let text_color = text_color.gamma_multiply(grow);
         // Rounded on top only, so the active tab runs straight into the list below.
         painter.rect_filled(rect, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, fill);
         let cy = rect.center().y;
@@ -2300,10 +2430,21 @@ impl App {
         if !self.show_settings {
             return;
         }
+        const SIZE: [f32; 2] = [780.0, 520.0];
+        if !self.settings_shown || self.settings_pos.is_none() {
+            // Open centred on the main window, wherever it is.
+            self.settings_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.center() - egui::vec2(SIZE[0], SIZE[1]) / 2.0);
+        }
         let mut builder = egui::ViewportBuilder::default()
             .with_title(tr("Settings"))
-            .with_inner_size([780.0, 520.0])
-            .with_min_inner_size([620.0, 420.0]);
+            .with_inner_size(SIZE)
+            .with_min_inner_size([640.0, 440.0])
+            .with_max_inner_size([980.0, 720.0])
+            .with_minimize_button(false)
+            .with_maximize_button(false);
+        if let Some(p) = self.settings_pos {
+            builder = builder.with_position(p);
+        }
         // One surface on macOS: the sidebar runs up behind the window buttons.
         #[cfg(target_os = "macos")]
         {
@@ -2318,7 +2459,10 @@ impl App {
             ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
             self.settings_shown = true;
         }
+        let title = tr("Settings");
         ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+            #[cfg(target_os = "macos")]
+            keep_only_close_button(title);
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 open = false;
             }
@@ -2349,27 +2493,39 @@ impl App {
         let mut report = false;
 
         egui::Panel::left("settings-nav")
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top, bottom: 12 }))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 14, right: 6, top, bottom: 12 }))
             .exact_size(190.0)
             .resizable(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if let Some(mark) = &self.mark {
-                        ui.add(egui::Image::new((mark.id(), egui::vec2(18.0, 18.0))).tint(pal.text));
-                    }
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(APP_NAME).font(theme::medium(14.0)).color(pal.text));
-                });
-                ui.add_space(14.0);
+                let about = self.settings_section == 5;
+                if !about {
+                    // The About page shows the logo itself; never two at once.
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        if let Some(mark) = &self.mark {
+                            ui.add(egui::Image::new((mark.id(), egui::vec2(18.0, 18.0))).tint(pal.text));
+                        }
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(APP_NAME).font(theme::medium(14.0)).color(pal.text));
+                    });
+                } else {
+                    ui.add_space(20.0);
+                }
+                // The section list sits in the middle of the column's height.
+                let list_h = SECTIONS.len() as f32 * 32.0;
+                ui.add_space(((ui.available_height() - list_h) / 2.0 - 24.0).max(14.0));
                 for (i, s) in SECTIONS.iter().enumerate() {
                     let selected = self.settings_section == i;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-                    if selected || resp.hovered() {
-                        ui.painter().rect_filled(rect, 6.0, if selected { pal.selected } else { pal.hover });
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+                    if selected {
+                        ui.painter().rect_filled(rect, 7.0, pal.raised);
+                        ui.painter().rect_stroke(rect, 7.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 7.0, pal.hover);
                     }
                     ui.painter().text(
-                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                        egui::pos2(rect.left() + 12.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         tr(s),
                         egui::FontId::proportional(13.0),
@@ -2401,8 +2557,8 @@ impl App {
                             ui.add_space(14.0);
                             ui.label(RichText::new(APP_NAME).font(theme::medium(20.0)).color(pal.text));
                             ui.add_space(4.0);
-                            let build = if OFFICIAL_BUILD { tr("Release build") } else { tr("Built from source") };
-                            ui.label(RichText::new(format!("{} · {build}", trf("Version {v}", &[("v", update::VERSION)]))).size(12.0).color(pal.muted));
+                            let build = if OFFICIAL_BUILD { tr("Official release") } else { tr("Community release") };
+                            ui.label(RichText::new(format!("{} · {build}", short_version())).size(12.0).color(pal.muted));
                         });
                         ui.add_space(28.0);
                         card(ui, &pal, |ui| {
@@ -2530,7 +2686,24 @@ impl App {
                             });
                         }
                         _ if !OFFICIAL_BUILD => {
-                            setting_row(ui, &pal, tr("Built from source"), tr("Update with git pull and cargo build. Automatic updates are off for source builds."), |_| {});
+                            setting_row(ui, &pal, tr("Check automatically"), tr("Look for a new version when Otodori opens"), |ui| {
+                                switch(ui, &pal, &mut s.auto_check_updates);
+                            });
+                            rule(ui, &pal);
+                            let status = match &update_state {
+                                UpdState::Checking => tr("Checking…").to_string(),
+                                UpdState::UpToDate => tr("Otodori is up to date").to_string(),
+                                UpdState::Available(r) => trf("{v} is available — pull and rebuild", &[("v", &r.version)]),
+                                UpdState::Failed(e) => e.clone(),
+                                _ => tr("Update with git pull and cargo build. Automatic updates are off for source builds.").to_string(),
+                            };
+                            setting_row(ui, &pal, tr("Built from source"), &status, |ui| {
+                                if matches!(update_state, UpdState::Checking) {
+                                    ui.spinner();
+                                } else if ui.button(tr("Check for Updates")).clicked() {
+                                    check_now = true;
+                                }
+                            });
                         }
                         _ => {
                             setting_row(ui, &pal, tr("Check automatically"), tr("Look for a new version when Otodori opens"), |ui| {
@@ -2731,20 +2904,188 @@ impl App {
             Cmd::CheckUpdates => {
                 self.show_settings = true;
                 self.settings_shown = false;
-                self.settings_section = 5;
-                if OFFICIAL_BUILD {
-                    self.check_updates();
-                }
+                self.settings_section = 4;
+                self.check_updates();
             }
             Cmd::ToggleDetails => self.inspector_open = !self.inspector_open,
             Cmd::ReportProblem => {
-                let mut body = format!("**What happened?**\n\n\n**What did you expect?**\n\n\n---\n{}", diagnostics(self));
-                if let Some(c) = &self.crash {
-                    body.push_str(&format!("\n\n**Crash report**\n```\n{}\n```", c.chars().take(3000).collect::<String>()));
-                }
-                let url = format!("https://github.com/{}/issues/new?body={}", update::REPO, url_encode(&body));
-                ctx.open_url(egui::OpenUrl::new_tab(url));
+                self.report = Some(ReportForm { message: String::new(), include_crash: self.crash.is_some(), state: ReportState::Editing, focused: false });
             }
+        }
+    }
+
+    fn report_on_github(&self, ctx: &egui::Context) {
+        let mut body = format!("**What happened?**\n\n\n**What did you expect?**\n\n\n---\n{}", diagnostics(self));
+        if let Some(c) = &self.crash {
+            body.push_str(&format!("\n\n**Crash report**\n```\n{}\n```", c.chars().take(3000).collect::<String>()));
+        }
+        let url = format!("https://github.com/{}/issues/new?template=bug.yml&diagnostics={}", update::REPO, url_encode(&body));
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+
+    /// Report a problem: a small window, no account needed.
+    fn report_window(&mut self, ctx: &egui::Context) {
+        if self.report.is_none() {
+            return;
+        }
+        // A send that finished in the background.
+        if let Some(rx) = &self.report_rx {
+            if let Ok(result) = rx.try_recv() {
+                if let Some(f) = self.report.as_mut() {
+                    f.state = match result {
+                        Ok(()) => ReportState::Sent,
+                        Err(e) => ReportState::Failed(e),
+                    };
+                }
+                self.report_rx = None;
+            }
+        }
+        let center = ctx.input(|i| i.viewport().outer_rect).map(|r| r.center());
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(tr("Report a problem"))
+            .with_inner_size([520.0, 470.0])
+            .with_min_inner_size([440.0, 400.0])
+            .with_max_inner_size([760.0, 720.0])
+            .with_minimize_button(false)
+            .with_maximize_button(false);
+        if let (Some(c), false) = (center, form_focused(&self.report)) {
+            builder = builder.with_position(c - egui::vec2(260.0, 235.0));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+        }
+        let diag = diagnostics(self);
+        let crash = self.crash.clone();
+        let recent = {
+            let now = now_secs();
+            self.settings.report_times.iter().filter(|t| now.saturating_sub(**t) < 3600).count()
+        };
+        let mut close = false;
+        let mut send = false;
+        let mut github = false;
+        let vid = egui::ViewportId::from_hash_of("otodori-report");
+        let form = self.report.as_mut().expect("checked above");
+        if !form.focused {
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+        }
+        let report_title = tr("Report a problem");
+        ctx.show_viewport_immediate(vid, builder, |ui, _| {
+            #[cfg(target_os = "macos")]
+            keep_only_close_button(report_title);
+            let pal = theme::pal(ui.visuals().dark_mode);
+            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            let top = if cfg!(target_os = "macos") { 40 } else { 20 };
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 24, right: 24, top, bottom: 20 }))
+                .show(ui, |ui| {
+                    let band = egui::Rect::from_min_size(ui.max_rect().min - egui::vec2(24.0, top as f32), egui::vec2(ui.max_rect().width() + 48.0, 36.0));
+                    if ui.interact(band, egui::Id::unique("report-drag"), egui::Sense::drag()).drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    ui.label(RichText::new(tr("Report a problem")).font(theme::medium(17.0)).color(pal.text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(tr("Reports are posted publicly so fixes can be tracked. Please don't include personal details.")).size(12.0).color(pal.muted));
+                    ui.add_space(14.0);
+                    match form.state.clone() {
+                        ReportState::Sent => {
+                            ui.add_space(30.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(tr("Thank you — your report was sent.")).size(14.0).color(pal.text));
+                                ui.add_space(16.0);
+                                if ui.button(tr("Close")).clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
+                        state => {
+                            let sending = matches!(state, ReportState::Sending);
+                            let r = ui.add_sized(
+                                [ui.available_width(), 150.0],
+                                egui::TextEdit::multiline(&mut form.message).hint_text(tr("What happened? What were you doing?")).margin(egui::Margin::same(10)),
+                            );
+                            if !form.focused {
+                                r.request_focus();
+                                form.focused = true;
+                            }
+                            ui.add_space(10.0);
+                            if crash.is_some() {
+                                ui.checkbox(&mut form.include_crash, tr("Include the crash report from last time"));
+                                ui.add_space(6.0);
+                            }
+                            egui::CollapsingHeader::new(RichText::new(tr("What's sent")).size(12.0).color(pal.muted)).show(ui, |ui| {
+                                let mut text = diag.clone();
+                                if form.include_crash {
+                                    if let Some(c) = &crash {
+                                        text.push_str("\n\n");
+                                        text.push_str(c);
+                                    }
+                                }
+                                ui.add(egui::Label::new(RichText::new(text).size(11.0).monospace().color(pal.muted)).wrap());
+                            });
+                            ui.add_space(10.0);
+                            if let ReportState::Failed(e) = &state {
+                                ui.label(RichText::new(trf("Couldn't send: {e}", &[("e", e)])).size(12.0).color(ui.visuals().error_fg_color));
+                                ui.add_space(6.0);
+                            }
+                            let limited = recent >= 3;
+                            if limited {
+                                ui.label(RichText::new(tr("You've sent a few reports already — please wait a little before sending another.")).size(12.0).color(pal.muted));
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal(|ui| {
+                                let ok = form.message.trim().chars().count() >= 5 || (form.include_crash && crash.is_some());
+                                let label = if sending { tr("Sending…") } else { tr("Send") };
+                                if ui.add_enabled(ok && !sending && !limited, egui::Button::new(label).min_size(egui::vec2(90.0, 28.0))).clicked() {
+                                    send = true;
+                                }
+                                if ui.button(tr("Cancel")).clicked() {
+                                    close = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let l = ui.add(egui::Label::new(RichText::new(tr("Report on GitHub instead")).size(12.0).color(pal.muted).underline()).sense(egui::Sense::click()));
+                                    if l.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        github = true;
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+        });
+        if send {
+            let form = self.report.as_mut().expect("open");
+            form.state = ReportState::Sending;
+            let r = report::Report {
+                message: form.message.trim().to_string(),
+                crash: if form.include_crash { self.crash.clone() } else { None },
+                diagnostics: diag,
+                install_id: self.settings.install_id.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(report::send(&r));
+                ctx2.request_repaint();
+            });
+            self.report_rx = Some(rx);
+            self.settings.report_times.retain(|t| now_secs().saturating_sub(*t) < 86_400);
+            self.settings.report_times.push(now_secs());
+            if r_has_crash(&self.report) {
+                self.crash = None;
+                if let Some(d) = config_dir() {
+                    let _ = std::fs::remove_file(d.join("crash.log"));
+                }
+            }
+        }
+        if github {
+            self.report_on_github(ctx);
+            close = true;
+        }
+        if close {
+            self.report = None;
         }
     }
 
@@ -2759,7 +3100,8 @@ impl App {
         let mut restart = false;
         let mut install: Option<update::Release> = None;
         egui::Panel::bottom("status-bar")
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin::symmetric(12, 0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin::symmetric(20, 0)))
             .exact_size(26.0)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -2820,9 +3162,9 @@ impl App {
             self.inspector_open = !self.inspector_open;
         }
         if crash_report {
+            // The form attaches the crash log; it's cleared once the report is sent.
             let ctx = ui.ctx().clone();
             self.command(Cmd::ReportProblem, &ctx);
-            crash_dismiss = true;
         }
         if crash_dismiss {
             self.crash = None;
@@ -2850,6 +3192,7 @@ impl App {
         let settings = &self.settings;
         let (speed, key_lock) = (tab.speed, tab.key_lock);
         egui::Panel::right("inspector")
+            .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 18, right: 18, top: 18, bottom: 14 }))
             .resizable(true)
             .default_size(320.0)
@@ -3244,6 +3587,7 @@ impl eframe::App for App {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let lights = if cfg!(target_os = "macos") && !fullscreen { 78 } else { 8 };
         egui::Panel::top("tab-strip")
+            .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: lights, right: 10, top: 3, bottom: 0 }))
             .exact_size(30.0)
             .show(ui, |ui| {
@@ -3298,28 +3642,32 @@ impl eframe::App for App {
             }
 
             // ---- filter bar
-            let tab_tags: Vec<String> = match &tab.tag_cache {
+            // Tags in this tab, most used first.
+            let tab_tags: Vec<(String, usize)> = match &tab.tag_cache {
                 Some((g, v)) if *g == data_gen => v.clone(),
                 _ => {
-                let mut v: Vec<String> = Vec::new();
-                for row in &tab.rows {
-                    let user = library.get(&row.path);
-                    let file_tags = match &row.state {
-                        State::Done(a) => a.tags.clone(),
-                        _ => Vec::new(),
-                    };
-                    for t in user.tags.into_iter().chain(file_tags) {
-                        if !v.contains(&t) {
-                            v.push(t);
+                    let mut counts: HashMap<String, usize> = HashMap::new();
+                    for row in &tab.rows {
+                        let user = library.get(&row.path);
+                        let mut seen_here: Vec<String> = user.tags.clone();
+                        if let State::Done(a) = &row.state {
+                            for t in &a.tags {
+                                if !seen_here.contains(t) {
+                                    seen_here.push(t.clone());
+                                }
+                            }
+                        }
+                        for t in seen_here {
+                            *counts.entry(t).or_default() += 1;
                         }
                     }
-                }
-                v.sort_by_key(|t| fold(t));
-                tab.tag_cache = Some((data_gen, v.clone()));
-                v
+                    let mut v: Vec<(String, usize)> = counts.into_iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| fold(&a.0).cmp(&fold(&b.0))));
+                    tab.tag_cache = Some((data_gen, v.clone()));
+                    v
                 }
             };
-            tab.tag_filter.retain(|t| tab_tags.contains(t));
+            tab.tag_filter.retain(|t| tab_tags.iter().any(|(n, _)| n == t));
             // The key picker decides which Camelot keys pass.
             tab.key_filter = match tab.key_pick {
                 None => Vec::new(),
@@ -3335,6 +3683,8 @@ impl eframe::App for App {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // Line the search box up with the table's text, not the row edge.
+                ui.add_space(CELL_PAD - 6.0);
                 search_field(ui, &pal, &mut tab.search, focus_search);
                 ui.add_space(6.0);
                 let mut any_active = false;
@@ -3486,14 +3836,32 @@ impl eframe::App for App {
                 any_active |= !tab.tag_filter.is_empty();
                 let mut clear = false;
                 chip(ui, &pal, &tag_label, !tab.tag_filter.is_empty(), &mut clear, |ui| {
+                    // A search box over a short scrolling list, most-used tags first, with counts.
+                    ui.set_width(260.0);
                     if tab_tags.is_empty() {
                         ui.label(RichText::new(tr("No tags yet")).color(pal.faint));
-                    }
-                    for t in &tab_tags {
-                        let mut on = tab.tag_filter.contains(t);
-                        if ui.checkbox(&mut on, t).changed() {
-                            if on { tab.tag_filter.push(t.clone()) } else { tab.tag_filter.retain(|x| x != t) }
-                        }
+                    } else {
+                        ui.add(egui::TextEdit::singleline(&mut tab.tag_query).hint_text(tr("Search tags")).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 5)));
+                        ui.add_space(6.0);
+                        let q = fold(tab.tag_query.trim());
+                        egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                            let mut shown = 0;
+                            for (t, n) in tab_tags.iter().filter(|(t, _)| q.is_empty() || fold(t).contains(&q)) {
+                                let mut on = tab.tag_filter.contains(t);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut on, RichText::new(t).size(12.5)).changed() {
+                                        if on { tab.tag_filter.push(t.clone()) } else { tab.tag_filter.retain(|x| x != t) }
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(n.to_string()).size(11.5).color(pal.faint));
+                                    });
+                                });
+                                shown += 1;
+                            }
+                            if shown == 0 {
+                                ui.label(RichText::new(tr("No matching tags")).color(pal.faint));
+                            }
+                        });
                     }
                     let set = !tab.tag_filter.is_empty();
                     popover_footer(ui, &pal, set, || tab.tag_filter.clear());
@@ -3542,7 +3910,9 @@ impl eframe::App for App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut never = false;
-                    chip(ui, &pal, tr("Columns"), false, &mut never, |ui| {
+                    chip(ui, &pal, tr("Display"), false, &mut never, |ui| {
+                        ui.label(RichText::new(tr("Columns")).size(11.0).color(pal.faint));
+                        ui.add_space(4.0);
                         let mut cols = settings.visible();
                         for (col, _, id, _, _) in COLS {
                             if id.is_empty() {
@@ -3676,11 +4046,17 @@ impl eframe::App for App {
                     items = keyed.into_iter().map(|(_, it)| it).collect();
                 }
                 // While matching: the reference first, then the closest tempos.
+                // While matching: the reference first, then the best harmonic fit, then the smallest tempo change.
                 None if ref_eff.is_some() => items.sort_by(|a, b| {
                     let k = |it: &Item| {
-                        if tab.reference == Some(tab.rows[it.idx].uid) { -1.0 } else { it.m.map_or(f32::MAX, |m| m.pct.abs()) }
+                        if tab.reference == Some(tab.rows[it.idx].uid) {
+                            (0u8, -1.0f32)
+                        } else {
+                            it.m.map_or((9, f32::MAX), |m| (1 + m.relation.rank(), m.pct.abs()))
+                        }
                     };
-                    k(a).partial_cmp(&k(b)).unwrap_or(Ordering::Equal)
+                    let (ka, kb) = (k(a), k(b));
+                    ka.0.cmp(&kb.0).then(ka.1.partial_cmp(&kb.1).unwrap_or(Ordering::Equal))
                 }),
                 None => {}
             }
@@ -3688,27 +4064,55 @@ impl eframe::App for App {
             };
 
             if let Some((r, title, artist)) = &ref_eff {
-                ui.horizontal_wrapped(|ui| {
-                    let who = if artist.is_empty() { title.clone() } else { format!("{artist} – {title}") };
-                    ui.label(RichText::new(tr("Mixing with")).color(pal.muted));
-                    ui.label(RichText::new(format!(
-                        "{who}   {:.1} BPM · {} · {}",
-                        r.bpm,
-                        settings.key_name(r.tonic, r.minor),
-                        settings.wheel(r.tonic, r.minor)
-                    )).strong());
-                    ui.separator();
-                    ui.label(tr("Tempo ±"));
-                    ui.add(egui::DragValue::new(&mut tab.tolerance).range(0.0..=50.0).speed(0.1).fixed_decimals(1).suffix(" %"));
-                    ui.checkbox(&mut tab.half_double, tr("Half/double time"));
-                    ui.checkbox(&mut tab.key_match, tr("Harmonic keys only"));
-                    if ui.button(tr("Open as tab")).clicked() {
-                        action = Some(Action::MatchesToTab(items.iter().map(|it| tab.rows[it.idx].uid).collect()));
-                    }
-                    if ui.button(tr("Done")).clicked() {
-                        action = Some(Action::SetReference(None));
-                    }
-                });
+                // The track being mixed from, as a card, with the match controls as chips beside it.
+                egui::Frame::new()
+                    .fill(pal.raised)
+                    .stroke(egui::Stroke::new(1.0, pal.hair))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin { left: 14, right: 10, top: 10, bottom: 10 })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(tr("Mixing from")).size(11.0).color(pal.faint));
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(title).font(theme::medium(14.0)).color(pal.text));
+                                    if !artist.is_empty() {
+                                        ui.label(RichText::new(artist).size(13.0).color(pal.muted));
+                                    }
+                                    ui.add_space(8.0);
+                                    for s in [format!("{:.1} BPM", r.bpm), settings.key_name(r.tonic, r.minor).to_string(), settings.wheel(r.tonic, r.minor)] {
+                                        ui.label(RichText::new(s).size(12.5).color(pal.text).background_color(pal.hover));
+                                    }
+                                });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let close = ui.add(egui::Button::new(RichText::new("×").size(15.0).color(pal.muted)).frame(false).min_size(egui::vec2(26.0, 26.0)));
+                                if close.on_hover_text(tr("Done")).clicked() {
+                                    action = Some(Action::SetReference(None));
+                                }
+                                if ui.add(egui::Button::new(tr("Open as tab")).min_size(egui::vec2(0.0, 28.0))).clicked() {
+                                    action = Some(Action::MatchesToTab(items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| r.uid)).collect()));
+                                }
+                                let mut never = false;
+                                chip(ui, &pal, &format!("{} ±{:.0}%", tr("Tempo"), tab.tolerance), true, &mut never, |ui| {
+                                    ui.label(RichText::new(tr("Largest speed change to allow")).size(11.5).color(pal.muted));
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Slider::new(&mut tab.tolerance, 1.0..=16.0).step_by(0.5).suffix(" %"));
+                                    ui.add_space(6.0);
+                                    ui.checkbox(&mut tab.half_double, tr("Half/double time"));
+                                });
+                                let label = if tab.key_match { tr("Harmonic only") } else { tr("Any key") };
+                                let mut never2 = false;
+                                chip(ui, &pal, label, tab.key_match, &mut never2, |ui| {
+                                    ui.radio_value(&mut tab.key_match, true, tr("Harmonic only"));
+                                    ui.radio_value(&mut tab.key_match, false, tr("Any key"));
+                                });
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
             }
             tab.shown = (items.len(), items.iter().map(|it| tab.rows[it.idx].size).sum());
 
@@ -3870,6 +4274,16 @@ impl eframe::App for App {
         }
         if self.selected.is_none() && std::env::var_os("OTODORI_PROFILE").is_some() {
             self.selected = self.tabs[self.active].rows.first().map(|r| r.uid);
+            // Screenshots of the mixing view and the report window.
+            if std::env::var_os("OTODORI_MATCH").is_some() {
+                let t = &mut self.tabs[self.active];
+                t.reference = t.rows.iter().find(|r| matches!(r.state, State::Done(_))).map(|r| r.uid);
+                t.key_match = false;
+                t.tolerance = 12.0;
+            }
+            if std::env::var_os("OTODORI_REPORT").is_some() && self.report.is_none() {
+                self.report = Some(ReportForm { message: String::new(), include_crash: false, state: ReportState::Editing, focused: false });
+            }
         }
         if open_inspector {
             self.inspector_open = true;
@@ -3881,6 +4295,7 @@ impl eframe::App for App {
             self.apply(a);
         }
         self.settings_window(&ctx);
+        self.report_window(&ctx);
         self.tag_editor(&ctx);
 
         if hovering_any {
@@ -4297,16 +4712,28 @@ fn cell(
         Col::Camelot => copyable(ui, settings.wheel(e.tonic, e.minor), shifted, out),
         Col::Shift => {
             if let Some(m) = &item.m {
-                let tag = if m.mult > 1.5 { "  2×" } else if m.mult < 0.75 { "  ½" } else { "" };
-                plain(ui, RichText::new(format!("{:+.1} %{tag}", m.pct)).monospace());
+                let tag = if m.mult > 1.5 { " · 2×" } else if m.mult < 0.75 { " · ½×" } else { "" };
+                plain(ui, RichText::new(format!("{:+.1}%{tag}", m.pct)).color(pal.text));
             }
         }
         Col::KeyAt => {
             if let Some(m) = &item.m {
-                let cents = if m.cents.abs() >= 25.0 { format!("  {:+.0}c", m.cents) } else { String::new() };
-                let text = format!("{} · {}{cents}", settings.key_name(m.tonic, e.minor), settings.wheel(m.tonic, e.minor));
-                let color = if m.compatible { theme::ok_color(pal) } else { pal.faint };
-                plain(ui, RichText::new(text).color(color));
+                let color = match m.relation {
+                    Relation::Same | Relation::Up | Relation::Down => theme::ok_color(pal),
+                    Relation::Relative => theme::tier_color("Atmos", pal),
+                    Relation::Clash => pal.faint,
+                };
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, color);
+                let detail = format!(
+                    "{} {} / {}{}",
+                    tr("Plays in"),
+                    settings.key_name(m.tonic, e.minor),
+                    settings.wheel(m.tonic, e.minor),
+                    if m.cents.abs() >= 25.0 { format!(" ({:+.0} cents)", m.cents) } else { String::new() }
+                );
+                ui.add(egui::Label::new(RichText::new(m.relation.label()).color(if m.relation == Relation::Clash { pal.faint } else { pal.text })).selectable(false))
+                    .on_hover_text(detail);
             }
         }
         Col::Length => plain(ui, fmt_duration(a.duration)),
