@@ -3,7 +3,10 @@
 //! Otodori: drag-and-drop BPM / key / quality checker for DJs.
 
 mod analyze;
+mod i18n;
 mod update;
+
+use i18n::{tr, trf, Lang};
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -96,6 +99,32 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 } else {
     "Show in folder"
 };
+
+/// 1294 → "1.3k", 25000 → "25k".
+fn compact_count(n: usize) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => {
+            let s = format!("{:.1}k", n as f32 / 1000.0);
+            s.replace(".0k", "k")
+        }
+        10_000..=999_999 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f32 / 1e6).replace(".0M", "M"),
+    }
+}
+
+/// 1294 → "1,294".
+fn group_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 
 fn fmt_size(bytes: u64) -> String {
     let b = bytes as f64;
@@ -233,6 +262,41 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Walks files and folders (recursively), calling found() for every audio file, in name order.
+fn walk_audio(paths: &[PathBuf], found: &mut dyn FnMut(PathBuf)) {
+    fn walk(dir: &Path, found: &mut dyn FnMut(PathBuf)) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<(PathBuf, bool)> =
+            rd.flatten().map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
+        entries.sort();
+        for (p, is_dir) in entries {
+            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                continue;
+            }
+            if is_dir {
+                walk(&p, found);
+            } else if is_audio(&p) {
+                found(p);
+            }
+        }
+    }
+    for p in paths {
+        if p.is_dir() {
+            walk(p, found);
+        } else if is_audio(p) {
+            found(p.clone());
+        }
+    }
+}
+
+/// Expands folders (recursively) and keeps only audio files.
+#[allow(dead_code)]
+fn collect_all(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_audio(paths, &mut |p| out.push(p));
+    out
 }
 
 /// Expands folders (recursively) and keeps only audio files.
@@ -389,9 +453,9 @@ fn file_sig(path: &Path) -> Option<(u64, u64)> {
 type Cache = Store<CacheEntry>;
 
 impl Cache {
-    fn get(&self, path: &Path) -> Option<&CacheEntry> {
+    /// The cached result for a file with this size and modification time (ns).
+    fn get_sig(&self, path: &Path, size: u64, mtime: u64) -> Option<&CacheEntry> {
         let e = self.map.get(&path_key(path))?;
-        let (size, mtime) = file_sig(path)?;
         (e.size == size && e.mtime == mtime && e.version == analyze::ANALYZER_VERSION).then_some(e)
     }
 
@@ -501,6 +565,8 @@ struct Settings {
     columns: Vec<String>,
     /// Every column id this config has seen, so newly added columns can be shown once.
     known_columns: Vec<String>,
+    /// None follows the system language.
+    language: Option<Lang>,
     auto_check_updates: bool,
     auto_install_updates: bool,
     /// Unix seconds of the last automatic update check.
@@ -519,6 +585,7 @@ impl Default for Settings {
             restore_session: true,
             columns: Vec::new(),
             known_columns: Vec::new(),
+            language: None,
             auto_check_updates: true,
             auto_install_updates: true,
             last_update_check: 0,
@@ -658,8 +725,8 @@ const COLS: [(Col, &str, &str, bool, f32); 26] = [
     (Col::Bpm, "BPM", "bpm", true, 58.0),
     (Col::Key, "Key", "key", true, 50.0),
     (Col::Camelot, "Camelot", "camelot", true, 64.0),
-    (Col::Shift, "To match", "", true, 86.0),
-    (Col::KeyAt, "Key when matched", "", true, 130.0),
+    (Col::Shift, "Tempo Δ", "", true, 86.0),
+    (Col::KeyAt, "Key after", "", true, 120.0),
     (Col::Length, "Length", "length", true, 54.0),
     (Col::Rating, "Rating", "rating", true, 84.0),
     (Col::Quality, "Quality", "quality", true, 96.0),
@@ -685,7 +752,7 @@ const COLS: [(Col, &str, &str, bool, f32); 26] = [
 fn header_name(col: Col, settings: &Settings) -> &'static str {
     match (col, settings.wheel) {
         (Col::Camelot, WheelNotation::OpenKey) => "Open Key",
-        _ => COLS.iter().find(|c| c.0 == col).map_or("", |c| c.1),
+        _ => tr(COLS.iter().find(|c| c.0 == col).map_or("", |c| c.1)),
     }
 }
 
@@ -714,6 +781,8 @@ struct Row {
 }
 
 struct Tab {
+    /// Stable identity while tabs are reordered.
+    id: u64,
     name: String,
     color: Option<[u8; 3]>,
     rows: Vec<Row>,
@@ -734,13 +803,24 @@ struct Tab {
     half_double: bool,
     key_match: bool,
     sort: Option<(Col, bool)>,
-    /// While renaming: (text being edited, name before editing, focus requested).
+    /// While renaming: (text being edited, focus requested).
     rename: Option<(String, bool)>,
+    /// Paths in this tab, for instant duplicate checks.
+    paths: std::collections::HashSet<PathBuf>,
+    /// Folder scans still adding files to this tab.
+    scanning: usize,
+    /// Filtered + sorted rows, reused until something they depend on changes.
+    view: Option<(u64, Vec<Item>)>,
+    /// Every tag used in this tab, by data generation.
+    tag_cache: Option<(u64, Vec<String>)>,
 }
+
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Tab {
     fn new(name: String) -> Self {
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name,
             color: None,
             rows: Vec::new(),
@@ -758,6 +838,10 @@ impl Tab {
             key_match: true,
             sort: None,
             rename: None,
+            paths: Default::default(),
+            scanning: 0,
+            view: None,
+            tag_cache: None,
         }
     }
 
@@ -860,6 +944,7 @@ enum SortVal {
 }
 
 /// One visible row: index into the tab's rows plus its derived values.
+#[derive(Clone)]
 struct Item {
     idx: usize,
     eff: Option<Eff>,
@@ -1032,11 +1117,28 @@ struct App {
     update_progress: Arc<AtomicU64>,
     icon: Option<egui::TextureHandle>,
     ctx: egui::Context,
+    /// Tab being dragged to a new position.
+    drag_tab: Option<u64>,
+    scroll_to_active: bool,
+    /// The settings window has been shown (and focused) since it was opened.
+    settings_shown: bool,
+    /// Bumped whenever rows, results, ratings or settings change; views rebuild when it moves.
+    data_gen: u64,
+    scans: mpsc::Receiver<ScanMsg>,
+    scan_tx: mpsc::Sender<ScanMsg>,
+    profile: (f32, Instant),
+}
+
+/// Files found by a background folder scan: (path, size, mtime in ns).
+enum ScanMsg {
+    Batch { tab: u64, files: Vec<(PathBuf, u64, u64)> },
+    Done { tab: u64 },
 }
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
         let settings = Settings::load();
+        let (scan_tx, scan_rx) = mpsc::channel::<ScanMsg>();
         let (tx, rx) = mpsc::channel::<Job>();
         let (res_tx, res_rx) = mpsc::channel::<JobResult>();
         let rx = Arc::new(Mutex::new(rx));
@@ -1065,7 +1167,8 @@ impl App {
                 if res_tx.send((id, result)).is_err() {
                     break;
                 }
-                ctx.request_repaint();
+                // Results are picked up a few times a second, not once per file.
+                ctx.request_repaint_after(Duration::from_millis(200));
             });
         }
         let mut app = Self {
@@ -1088,6 +1191,13 @@ impl App {
             update_progress: Arc::default(),
             icon: None,
             ctx: ctx.clone(),
+            drag_tab: None,
+            scroll_to_active: false,
+            settings_shown: false,
+            data_gen: 0,
+            scans: scan_rx,
+            scan_tx,
+            profile: (0.0, Instant::now()),
         };
         if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
@@ -1158,28 +1268,56 @@ impl App {
         self.next_id
     }
 
+    /// Scans files and folders on a background thread; rows arrive in batches.
     fn add_to(&mut self, tab: usize, paths: &[PathBuf]) {
-        for path in collect(paths) {
-            if self.tabs[tab].rows.iter().any(|r| r.path == path) {
+        let tab_id = self.tabs[tab].id;
+        self.tabs[tab].scanning += 1;
+        let (tx, ctx, paths) = (self.scan_tx.clone(), self.ctx.clone(), paths.to_vec());
+        std::thread::spawn(move || {
+            let mut batch = Vec::with_capacity(256);
+            let mut last = Instant::now();
+            walk_audio(&paths, &mut |p| {
+                let (size, mtime) = file_sig(&p).unwrap_or((0, 0));
+                batch.push((p, size, mtime));
+                if batch.len() >= 256 || last.elapsed() > Duration::from_millis(150) {
+                    let _ = tx.send(ScanMsg::Batch { tab: tab_id, files: std::mem::take(&mut batch) });
+                    ctx.request_repaint();
+                    last = Instant::now();
+                }
+            });
+            if !batch.is_empty() {
+                let _ = tx.send(ScanMsg::Batch { tab: tab_id, files: batch });
+            }
+            let _ = tx.send(ScanMsg::Done { tab: tab_id });
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_rows(&mut self, tab_id: u64, files: Vec<(PathBuf, u64, u64)>) {
+        let Some(tab) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        for (path, size, mtime) in files {
+            if self.tabs[tab].paths.contains(&path) {
                 continue;
             }
             let name = analyze::clean_text(
                 &path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
             );
             let (uid, job) = (self.id(), self.id());
-            let (state, bpm_mult, kind) = match self.cache.get(&path) {
+            let (state, bpm_mult, kind) = match self.cache.get_sig(&path, size, mtime) {
                 Some(e) if e.analysis.meta_version < analyze::META_VERSION => {
                     (State::Done(e.analysis.clone()), e.bpm_mult, Some(JobKind::Tags(Box::new(e.analysis.clone()))))
                 }
                 Some(e) => (State::Done(e.analysis.clone()), e.bpm_mult, None),
                 None => (State::Pending, 1.0, Some(JobKind::Full)),
             };
-            let (size, mtime) = file_sig(&path).map_or((0, 0), |(s, m)| (s, m / 1_000_000_000));
-            self.tabs[tab].rows.push(Row { uid, job, path: path.clone(), name, state, bpm_mult, size, mtime });
+            let t = &mut self.tabs[tab];
+            t.paths.insert(path.clone());
+            t.rows.push(Row { uid, job, path: path.clone(), name, state, bpm_mult, size, mtime: mtime / 1_000_000_000 });
             if let Some(kind) = kind {
                 let _ = self.jobs.send((job, path, kind));
             }
         }
+        self.data_gen += 1;
     }
 
     /// Loose files go into the active tab; each folder gets a tab named after it
@@ -1255,7 +1393,7 @@ impl App {
             let i = self.new_tab(st.name);
             let t = &mut self.tabs[i];
             (t.color, t.speed, t.key_lock) = (st.color, st.speed, st.key_lock);
-            let paths: Vec<PathBuf> = st.paths.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
+            let paths: Vec<PathBuf> = st.paths.iter().map(PathBuf::from).collect();
             self.add_to(i, &paths);
         }
         self.active = s.active.min(self.tabs.len() - 1);
@@ -1266,6 +1404,9 @@ impl App {
             return;
         }
         self.last_session_check = Instant::now();
+        if !force && self.tabs.iter().any(|t| t.scanning > 0) {
+            return;
+        }
         let session = if self.settings.restore_session { self.session() } else { Session { tabs: vec![], active: 0 } };
         let json = serde_json::to_string(&session).unwrap_or_default();
         if json != self.last_session && write_config("session.json", &session) {
@@ -1274,6 +1415,16 @@ impl App {
     }
 
     fn apply(&mut self, action: Action) {
+        self.apply_inner(action);
+        self.data_gen += 1;
+        for t in &mut self.tabs {
+            if t.paths.len() != t.rows.len() {
+                t.paths = t.rows.iter().map(|r| r.path.clone()).collect();
+            }
+        }
+    }
+
+    fn apply_inner(&mut self, action: Action) {
         let active = self.active;
         match action {
             Action::Remove(uid) => self.tabs[active].rows.retain(|r| r.uid != uid),
@@ -1376,181 +1527,136 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut restart_now = false;
         let mut close = None;
+        let mut close_others = None;
         let mut select = None;
         let mut new_tab = false;
+        let mut rects: Vec<egui::Rect> = Vec::with_capacity(self.tabs.len());
         let visuals = ui.visuals().clone();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for i in 0..self.tabs.len() {
-                // ---- rename in place: Enter keeps the new name, Esc goes back to the old one
-                if let Some((buf, focused)) = &mut self.tabs[i].rename {
-                    let id = ui.scope_id().with(("tab-rename", i));
-                    let r = ui.add(egui::TextEdit::singleline(buf).id(id).desired_width(150.0).font(egui::TextStyle::Body));
-                    if !*focused {
-                        r.request_focus();
-                        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                        let all = egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(buf.chars().count()),
-                        );
-                        state.cursor.set_char_range(Some(all));
-                        state.store(ui.ctx(), id);
-                        *focused = true;
-                    }
-                    let (enter, esc) = ui.input(|inp| (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape)));
-                    if esc {
-                        self.tabs[i].rename = None;
-                    } else if enter || r.lost_focus() {
-                        let new = buf.trim().to_string();
-                        if !new.is_empty() {
-                            self.tabs[i].name = new;
-                        }
-                        self.tabs[i].rename = None;
-                    }
-                    continue;
-                }
-
-                // ---- the tab itself
-                let tab = &self.tabs[i];
-                let is_active = self.active == i;
-                let base = tab.color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-                let fill = match (base, is_active) {
-                    (Some(c), true) => c,
-                    (Some(c), false) => c.gamma_multiply(0.35),
-                    (None, true) => visuals.selection.bg_fill,
-                    (None, false) => visuals.faint_bg_color,
-                };
-                let text_color = match (base, is_active) {
-                    (Some(c), true) => {
-                        let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-                        if luma > 150.0 { Color32::BLACK } else { Color32::WHITE }
-                    }
-                    (None, true) => visuals.strong_text_color(),
-                    _ => visuals.text_color(),
-                };
-                let font = egui::FontId::proportional(13.5);
-                let name_g = ui.painter().layout_no_wrap(tab.name.clone(), font.clone(), text_color);
-                let count_g = ui.painter().layout_no_wrap(
-                    tab.rows.len().to_string(),
-                    egui::FontId::proportional(11.5),
-                    text_color.gamma_multiply(0.65),
-                );
-                let (pad, close_w, h) = (10.0, 16.0, 26.0);
-                let width = pad + name_g.size().x + 6.0 + count_g.size().x + 4.0 + close_w + 6.0;
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
-                let painter = ui.painter_at(rect.expand(1.0));
-                let hovered = resp.hovered() || resp.context_menu_opened();
-                let fill = if hovered && !is_active { fill.gamma_multiply(1.6) } else { fill };
-                painter.rect_filled(rect, 6.0, fill);
-                let cy = rect.center().y;
-                painter.galley(egui::pos2(rect.left() + pad, cy - name_g.size().y / 2.0), name_g.clone(), text_color);
-                painter.galley(
-                    egui::pos2(rect.left() + pad + name_g.size().x + 6.0, cy - count_g.size().y / 2.0),
-                    count_g,
-                    text_color,
-                );
-                let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 6.0 - close_w / 2.0, cy), egui::vec2(close_w, close_w));
-                let pointer = ui.input(|inp| inp.pointer.hover_pos());
-                let over_close = hovered && pointer.is_some_and(|p| close_rect.contains(p));
-                if hovered {
-                    if over_close {
-                        painter.rect_filled(close_rect, 4.0, text_color.gamma_multiply(0.18));
-                    }
-                    painter.text(close_rect.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(15.0), text_color);
-                }
-                if resp.clicked() {
-                    if over_close { close = Some(i) } else { select = Some(i) }
-                }
-                if resp.middle_clicked() {
-                    close = Some(i);
-                }
-                if resp.double_clicked() && !over_close {
-                    let name = self.tabs[i].name.clone();
-                    self.tabs[i].rename = Some((name, false));
-                }
-                let resp = resp.on_hover_text("double-click to rename · right-click for colour");
-                resp.context_menu(|ui| {
-                    if ui.button("Rename").clicked() {
-                        let name = self.tabs[i].name.clone();
-                        self.tabs[i].rename = Some((name, false));
-                        ui.close();
-                    }
-                    ui.menu_button("Colour", |ui| {
-                        const SWATCHES: [[u8; 3]; 10] = [
-                            [229, 72, 77], [245, 140, 60], [245, 200, 70], [120, 200, 90], [60, 180, 150],
-                            [70, 160, 240], [100, 110, 240], [160, 100, 230], [230, 100, 180], [140, 140, 150],
-                        ];
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(200.0);
-                            for c in SWATCHES {
-                                let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
-                                if self.tabs[i].color == Some(c) {
-                                    ui.painter().rect_stroke(r.expand(1.5), 5.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()), egui::StrokeKind::Outside);
-                                }
-                                if resp.clicked() {
-                                    self.tabs[i].color = Some(c);
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.label("Custom");
-                        let [r, g, b] = self.tabs[i].color.unwrap_or([90, 170, 255]);
-                        let mut c = Color32::from_rgb(r, g, b);
-                        if egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque) {
-                            self.tabs[i].color = Some([c.r(), c.g(), c.b()]);
-                        }
-                        ui.separator();
-                        if ui.button("No colour").clicked() {
-                            self.tabs[i].color = None;
-                            ui.close();
-                        }
-                    });
-                    ui.separator();
-                    if ui.button("Close tab").clicked() {
-                        close = Some(i);
-                        ui.close();
-                    }
-                });
-            }
-            let plus = egui::Button::new(RichText::new("+").size(18.0)).frame(false);
-            if ui.add(plus).on_hover_text("New tab").clicked() {
-                new_tab = true;
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if gear_button(ui).on_hover_text("Settings").clicked() {
+                if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
                     self.show_settings = true;
+                    self.settings_shown = false;
                 }
                 match self.update_state() {
                     UpdState::Available(r) => {
-                        let b = egui::Button::new(RichText::new(format!("⬆ Update to {}", r.version)).color(Color32::WHITE)).fill(ACCENT);
-                        let notes = if r.notes.trim().is_empty() { "What's new is on the release page".to_string() } else { r.notes.clone() };
-                        if ui.add(b).on_hover_text(notes).clicked() {
+                        let b = egui::Button::new(RichText::new(trf("Update to {v}", &[("v", &r.version)])).color(Color32::WHITE)).fill(ACCENT);
+                        let notes = r.notes.trim().to_string();
+                        let resp = ui.add(b);
+                        let resp = if notes.is_empty() { resp } else { resp.on_hover_text(notes) };
+                        if resp.clicked() {
                             if r.asset.is_some() { self.install_update(r) } else { ui.ctx().open_url(egui::OpenUrl::new_tab(r.page)) }
                         }
                     }
                     UpdState::Downloading(total) => {
                         let done = self.update_progress.load(std::sync::atomic::Ordering::Relaxed);
-                        let pct = if total > 0 { done as f32 / total as f32 * 100.0 } else { 0.0 };
-                        ui.label(RichText::new(format!("Updating… {pct:.0} %")).weak());
-                        ui.spinner();
+                        let pct = if total > 0 { (done as f32 / total as f32 * 100.0) as u32 } else { 0 };
+                        ui.weak(trf("Updating… {p}%", &[("p", &pct.to_string())]));
                     }
-                    UpdState::Installed(v) => {
-                        let b = egui::Button::new(RichText::new(format!("Restart to use {v}")).color(Color32::WHITE)).fill(ACCENT);
-                        if ui.add(b).on_hover_text("the update is installed; it starts with the next launch").clicked() {
+                    UpdState::Installed(_) => {
+                        let b = egui::Button::new(RichText::new(tr("Restart to update")).color(Color32::WHITE)).fill(ACCENT);
+                        if ui.add(b).clicked() {
                             restart_now = true;
                         }
                     }
                     _ => {}
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("tab-strip")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for i in 0..self.tabs.len() {
+                                    let (rect, resp) = self.tab_widget(ui, i, &visuals);
+                                    rects.push(rect);
+                                    let Some(resp) = resp else { continue };
+                                    if resp.clicked() {
+                                        let over_slot = resp.interact_pointer_pos().is_some_and(|p| p.x > rect.right() - 26.0);
+                                        if over_slot { close = Some(i) } else { select = Some(i) }
+                                    }
+                                    if resp.middle_clicked() {
+                                        close = Some(i);
+                                    }
+                                    if resp.double_clicked() {
+                                        let name = self.tabs[i].name.clone();
+                                        self.tabs[i].rename = Some((name, false));
+                                    }
+                                    if resp.drag_started() {
+                                        self.drag_tab = Some(self.tabs[i].id);
+                                    }
+                                    if self.active == i && self.scroll_to_active {
+                                        resp.scroll_to_me(None);
+                                        self.scroll_to_active = false;
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(tr("Rename")).clicked() {
+                                            let name = self.tabs[i].name.clone();
+                                            self.tabs[i].rename = Some((name, false));
+                                            ui.close();
+                                        }
+                                        ui.menu_button(tr("Color"), |ui| self.color_menu(ui, i));
+                                        ui.separator();
+                                        if self.tabs.len() > 1 && ui.button(tr("Close other tabs")).clicked() {
+                                            close_others = Some(i);
+                                            ui.close();
+                                        }
+                                        if ui.button(tr("Close tab")).clicked() {
+                                            close = Some(i);
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                let plus = egui::Button::new(RichText::new("+").size(18.0)).frame(false);
+                                if ui.add(plus).on_hover_text(tr("New tab")).clicked() {
+                                    new_tab = true;
+                                }
+                            });
+                        });
+                });
             });
         });
+
+        // ---- drag a tab sideways to reorder
+        if let Some(drag_id) = self.drag_tab {
+            let from = self.tabs.iter().position(|t| t.id == drag_id);
+            let pointer = ui.input(|i| i.pointer.latest_pos());
+            let target = pointer.map(|p| rects.iter().filter(|r| r.center().x < p.x).count());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let (Some(from), Some(to)) = (from, target) {
+                if let Some(x) = rects.get(to).map(|r| r.left() - 2.0).or_else(|| rects.last().map(|r| r.right() + 2.0)) {
+                    if to != from && to != from + 1 {
+                        let y = rects.first().map_or(egui::Rangef::new(0.0, 0.0), |r| r.y_range());
+                        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tab-drop"))).vline(x, y, egui::Stroke::new(2.5, ACCENT));
+                    }
+                }
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                if let (Some(from), Some(to)) = (from, target) {
+                    let active_id = self.tabs[self.active].id;
+                    let tab = self.tabs.remove(from);
+                    let to = if to > from { to - 1 } else { to };
+                    self.tabs.insert(to.min(self.tabs.len()), tab);
+                    self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+                }
+                self.drag_tab = None;
+            }
+        }
+
         if let Some(i) = select {
             self.active = i;
         }
         if new_tab {
             let n = self.next_tab_name();
             self.active = self.new_tab(n);
+            self.scroll_to_active = true;
+        }
+        if let Some(keep) = close_others {
+            let id = self.tabs[keep].id;
+            self.tabs.retain(|t| t.id == id);
+            self.active = 0;
         }
         if let Some(i) = close {
             self.close_tab(i);
@@ -1561,196 +1667,356 @@ impl App {
         }
     }
 
+    /// Draws one tab. Returns its rect and, unless it is being renamed, its response.
+    /// The track count and the close button share one slot: hover swaps the count for ×.
+    fn tab_widget(&mut self, ui: &mut egui::Ui, i: usize, visuals: &egui::Visuals) -> (egui::Rect, Option<egui::Response>) {
+        // Renaming in place: Enter keeps the new name, Esc goes back to the old one.
+        let tab_id = self.tabs[i].id;
+        if let Some((buf, focused)) = &mut self.tabs[i].rename {
+            let id = ui.scope_id().with(("tab-rename", tab_id));
+            let r = ui.add(egui::TextEdit::singleline(buf).id(id).desired_width(150.0));
+            if !*focused {
+                r.request_focus();
+                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()));
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), id);
+                *focused = true;
+            }
+            let (enter, esc) = ui.input(|inp| (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape)));
+            if esc {
+                self.tabs[i].rename = None;
+            } else if enter || r.lost_focus() {
+                let new = buf.trim().to_string();
+                if !new.is_empty() {
+                    self.tabs[i].name = new;
+                }
+                self.tabs[i].rename = None;
+            }
+            return (r.rect, None);
+        }
+
+        let tab = &self.tabs[i];
+        let is_active = self.active == i;
+        let dragging = self.drag_tab == Some(tab.id);
+        let base = tab.color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        let fill = match (base, is_active) {
+            (Some(c), true) => c,
+            (Some(c), false) => c.gamma_multiply(0.35),
+            (None, true) => visuals.selection.bg_fill,
+            (None, false) => visuals.faint_bg_color,
+        };
+        let text_color = match (base, is_active) {
+            (Some(c), true) => {
+                let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+                if luma > 150.0 { Color32::BLACK } else { Color32::WHITE }
+            }
+            (None, true) => visuals.strong_text_color(),
+            _ => visuals.text_color(),
+        };
+
+        // Long names are cut with "…"; the full name is in the tooltip.
+        let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), egui::FontId::proportional(13.5), text_color);
+        job.wrap = egui::text::TextWrapping { max_width: 170.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let name_g = ui.painter().layout_job(job);
+        let count_g = ui.painter().layout_no_wrap(compact_count(tab.rows.len()), egui::FontId::proportional(11.5), text_color.gamma_multiply(0.65));
+        let slot_w = count_g.size().x.max(14.0);
+        let (pad, gap, h) = (10.0, 6.0, 26.0);
+        let width = pad + name_g.size().x + gap + slot_w + 8.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click_and_drag());
+        let hovered = (resp.hovered() || resp.context_menu_opened()) && self.drag_tab.is_none();
+        let fill = if hovered && !is_active { fill.gamma_multiply(1.6) } else { fill };
+        let fill = if dragging { fill.gamma_multiply(0.6) } else { fill };
+        let painter = ui.painter_at(rect.expand(1.0));
+        painter.rect_filled(rect, 6.0, fill);
+        let cy = rect.center().y;
+        painter.galley(egui::pos2(rect.left() + pad, cy - name_g.size().y / 2.0), name_g, text_color);
+        let slot = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - slot_w / 2.0, cy), egui::vec2(slot_w.max(18.0), 18.0));
+        if hovered {
+            let over = ui.input(|inp| inp.pointer.hover_pos()).is_some_and(|p| p.x > rect.right() - 26.0);
+            if over {
+                painter.rect_filled(slot, 4.0, text_color.gamma_multiply(0.18));
+            }
+            painter.text(slot.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(15.0), text_color);
+        } else {
+            painter.galley(egui::pos2(slot.center().x - count_g.size().x / 2.0, cy - count_g.size().y / 2.0), count_g, text_color);
+        }
+
+        let resp = if self.drag_tab.is_none() {
+            let (n, bytes, pending) = tab.rows.iter().fold((0usize, 0u64, 0usize), |(n, b, p), r| {
+                (n + 1, b + r.size, p + matches!(r.state, State::Pending) as usize)
+            });
+            let name = tab.name.clone();
+            resp.on_hover_ui(move |ui| {
+                ui.strong(&name);
+                let mut detail = format!(
+                    "{} · {}",
+                    trf("{n} tracks", &[("n", &group_thousands(n))]),
+                    fmt_size(bytes)
+                );
+                if pending > 0 {
+                    detail.push_str(" · ");
+                    detail.push_str(&trf("{n} analyzing", &[("n", &pending.to_string())]));
+                }
+                ui.weak(detail);
+            })
+        } else {
+            resp
+        };
+        (rect, Some(resp))
+    }
+
+    fn color_menu(&mut self, ui: &mut egui::Ui, i: usize) {
+        const SWATCHES: [[u8; 3]; 10] = [
+            [229, 72, 77], [245, 140, 60], [245, 200, 70], [120, 200, 90], [60, 180, 150],
+            [70, 160, 240], [100, 110, 240], [160, 100, 230], [230, 100, 180], [140, 140, 150],
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(200.0);
+            for c in SWATCHES {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
+                if self.tabs[i].color == Some(c) {
+                    ui.painter().rect_stroke(r.expand(1.5), 5.0, egui::Stroke::new(2.0, ui.visuals().strong_text_color()), egui::StrokeKind::Outside);
+                }
+                if resp.clicked() {
+                    self.tabs[i].color = Some(c);
+                }
+            }
+        });
+        ui.separator();
+        ui.label(tr("Custom"));
+        let [r, g, b] = self.tabs[i].color.unwrap_or([90, 170, 255]);
+        let mut c = Color32::from_rgb(r, g, b);
+        if egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque) {
+            self.tabs[i].color = Some([c.r(), c.g(), c.b()]);
+        }
+        ui.separator();
+        if ui.button(tr("None")).clicked() {
+            self.tabs[i].color = None;
+            ui.close();
+        }
+    }
+
+    /// Settings open in a window of their own that can be moved and resized.
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
         }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(format!("{APP_NAME} – {}", tr("Settings")))
+            .with_inner_size([560.0, 680.0])
+            .with_min_inner_size([440.0, 360.0]);
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
+            builder = builder.with_icon(Arc::new(icon));
+        }
         let mut open = true;
+        let vid = egui::ViewportId::from_hash_of("otodori-settings");
+        if !self.settings_shown {
+            // Bring the window forward when it opens (and when the gear is clicked while it's already open).
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+            self.settings_shown = true;
+        }
+        ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+            });
+        });
+        if !open {
+            self.show_settings = false;
+            self.settings_shown = false;
+            self.zoom_edit = None;
+        }
+    }
+
+    fn settings_contents(&mut self, ui: &mut egui::Ui) {
         let mut check_now = false;
         let mut install_now: Option<update::Release> = None;
         let mut restart_now = false;
         let mut clear_cache = false;
         let mut reset_columns = false;
-        egui::Window::new(RichText::new("Settings").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .scroll([false, true])
-            .max_height((ctx.content_rect().height() - 80.0).max(200.0))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                // ---- header: logo, name, version
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if let Some(icon) = &self.icon {
+                ui.add(egui::Image::new((icon.id(), egui::vec2(48.0, 48.0))).corner_radius(11.0));
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(APP_NAME).size(22.0).strong());
                 ui.horizontal(|ui| {
-                    if let Some(icon) = &self.icon {
-                        ui.add(egui::Image::new((icon.id(), egui::vec2(44.0, 44.0))).corner_radius(10.0));
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(APP_NAME).size(22.0).strong());
-                        ui.horizontal(|ui| {
-                            ui.weak(format!("Version {}", update::VERSION));
-                            ui.weak("·");
-                            ui.weak("AGPL-3.0");
-                            ui.weak("·");
-                            ui.hyperlink_to("GitHub", format!("https://github.com/{}", update::REPO));
-                        });
-                    });
+                    ui.weak(trf("Version {v}", &[("v", update::VERSION)]));
+                    ui.weak("·");
+                    ui.weak("AGPL-3.0");
+                    ui.weak("·");
+                    ui.hyperlink_to("GitHub", format!("https://github.com/{}", update::REPO));
                 });
-                ui.separator();
-                let update_state = self.update.lock().map(|s| s.clone()).unwrap_or(UpdState::Idle);
-                let zoom_edit = &mut self.zoom_edit;
-                let s = &mut self.settings;
-                egui::Grid::new("settings").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
-                    ui.strong("Appearance");
-                    ui.end_row();
-                    ui.label("Theme");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut s.theme, ThemeChoice::System, "System");
-                        ui.selectable_value(&mut s.theme, ThemeChoice::Dark, "Dark");
-                        ui.selectable_value(&mut s.theme, ThemeChoice::Light, "Light");
-                    });
-                    ui.end_row();
-                    ui.label("Interface size");
-                    ui.horizontal(|ui| {
-                        // The new size is applied when you let go (or press Enter), so the window
-                        // doesn't rescale under the mouse while dragging.
-                        let edit = zoom_edit.get_or_insert(s.zoom);
-                        let r = ui.add(
-                            egui::Slider::new(edit, 0.7..=1.8)
-                                .step_by(0.05)
-                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                                .custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
-                        );
-                        let busy = r.dragged() || r.has_focus() || (r.hovered() && ui.input(|i| i.pointer.primary_down()));
-                        if !busy && (*edit - s.zoom).abs() > 1e-4 {
-                            s.zoom = *edit;
-                        }
-                        if (s.zoom - 1.0).abs() > 1e-4 && ui.small_button("100 %").clicked() {
-                            s.zoom = 1.0;
-                            *edit = 1.0;
-                        }
-                    });
-                    ui.end_row();
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
 
-                    ui.strong("Keys");
-                    ui.end_row();
-                    ui.label("Key names");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut s.spelling, Spelling::Mixed, "Mixed (Db, F#m)");
-                        ui.selectable_value(&mut s.spelling, Spelling::Sharps, "Sharps (C#)");
-                        ui.selectable_value(&mut s.spelling, Spelling::Flats, "Flats (Db)");
-                    });
-                    ui.end_row();
-                    ui.label("Key wheel");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut s.wheel, WheelNotation::Camelot, "Camelot (8A)");
-                        ui.selectable_value(&mut s.wheel, WheelNotation::OpenKey, "Open Key (1m)");
-                    });
-                    ui.end_row();
-
-                    ui.strong("Tempo");
-                    ui.end_row();
-                    ui.label("Show BPM in range").on_hover_text(
-                        "Detected tempos are doubled or halved into this range,\nso a 87.5 BPM read of a 175 BPM track shows as 175.",
-                    );
-                    let current = TEMPO_FLOORS.iter().find(|f| f.0 == s.tempo_floor).map_or("Custom", |f| f.1);
-                    egui::ComboBox::from_id_salt("tempo-range").selected_text(current).show_ui(ui, |ui| {
-                        for (v, label) in TEMPO_FLOORS {
-                            ui.selectable_value(&mut s.tempo_floor, v, label);
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.strong("Library");
-                    ui.end_row();
-                    ui.label("Reopen tabs on launch");
-                    ui.checkbox(&mut s.restore_session, "");
-                    ui.end_row();
-                    ui.label("Analysis threads");
-                    ui.horizontal(|ui| {
-                        let auto = s.threads == 0;
-                        ui.add(egui::DragValue::new(&mut s.threads).range(0..=32).custom_formatter(|v, _| {
-                            if v == 0.0 { "auto".into() } else { format!("{v:.0}") }
-                        }));
-                        ui.weak(if auto { "applies on next launch" } else { "applies on next launch" });
-                    });
-                    ui.end_row();
-                    ui.label("Analysis cache");
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} files", self.cache.map.len()));
-                        if ui.button("Clear").on_hover_text("forget all saved BPM / key results").clicked() {
-                            clear_cache = true;
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Your stars, ratings and tags");
-                    ui.label(format!("{} files", self.library.map.len()));
-                    ui.end_row();
-                    ui.label("Columns");
-                    if ui.button("Reset layout").clicked() {
-                        reset_columns = true;
-                    }
-                    ui.end_row();
-
-                    ui.strong("Updates");
-                    ui.end_row();
-                    ui.label("Check automatically");
-                    ui.checkbox(&mut s.auto_check_updates, "").on_hover_text("look for a new version on launch (at most every 6 hours)");
-                    ui.end_row();
-                    ui.label("Install automatically");
-                    ui.checkbox(&mut s.auto_install_updates, "").on_hover_text("download new versions in the background; they start on the next launch");
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal(|ui| {
-                        let busy = matches!(update_state, UpdState::Checking | UpdState::Downloading(_));
-                        if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
-                            check_now = true;
-                        }
-                        match &update_state {
-                            UpdState::Idle => {}
-                            UpdState::Checking => {
-                                ui.spinner();
-                                ui.weak("checking…");
-                            }
-                            UpdState::UpToDate => {
-                                ui.label(RichText::new("✔ You're up to date").color(Color32::from_rgb(110, 200, 120)));
-                            }
-                            UpdState::Available(r) => {
-                                ui.label(format!("{} is available", r.version));
-                                if r.asset.is_some() {
-                                    if ui.button("Install").clicked() {
-                                        install_now = Some(r.clone());
-                                    }
-                                } else {
-                                    ui.hyperlink_to("Download", &r.page);
-                                }
-                            }
-                            UpdState::Downloading(_) => {
-                                ui.spinner();
-                                ui.weak("downloading…");
-                            }
-                            UpdState::Installed(v) => {
-                                ui.label(format!("{v} installed"));
-                                if ui.button("Restart now").clicked() {
-                                    restart_now = true;
-                                }
-                            }
-                            UpdState::Failed(e) => {
-                                ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-                ui.add_space(6.0);
-                if let Some(dir) = config_dir() {
-                    ui.horizontal(|ui| {
-                        ui.weak("Data folder:");
-                        if ui.link(dir.display().to_string()).clicked() {
-                            open_path(&dir);
-                        }
-                    });
+        let update_state = self.update.lock().map(|s| s.clone()).unwrap_or(UpdState::Idle);
+        let cache_n = self.cache.map.len();
+        let lib_n = self.library.map.len();
+        let zoom_edit = &mut self.zoom_edit;
+        let s = &mut self.settings;
+        let section = |ui: &mut egui::Ui, title: &str| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(title).strong().size(14.5));
+            ui.end_row();
+        };
+        egui::Grid::new("settings").num_columns(2).spacing([28.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+            section(ui, tr("Appearance"));
+            ui.label(tr("Language"));
+            let current = s.language.map_or(tr("System"), |l| l.native_name());
+            egui::ComboBox::from_id_salt("language").selected_text(current).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.language, None, tr("System"));
+                for l in Lang::ALL {
+                    ui.selectable_value(&mut s.language, Some(l), l.native_name());
                 }
             });
+            ui.end_row();
+            ui.label(tr("Theme"));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.theme, ThemeChoice::System, tr("System"));
+                ui.selectable_value(&mut s.theme, ThemeChoice::Dark, tr("Dark"));
+                ui.selectable_value(&mut s.theme, ThemeChoice::Light, tr("Light"));
+            });
+            ui.end_row();
+            ui.label(tr("Zoom"));
+            ui.horizontal(|ui| {
+                // Applied when the slider is released, so the window doesn't rescale under the pointer.
+                let edit = zoom_edit.get_or_insert(s.zoom);
+                let r = ui.add(
+                    egui::Slider::new(edit, 0.7..=1.8)
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                );
+                let busy = r.dragged() || r.has_focus() || (r.hovered() && ui.input(|i| i.pointer.primary_down()));
+                if !busy && (*edit - s.zoom).abs() > 1e-4 {
+                    s.zoom = *edit;
+                }
+                if (s.zoom - 1.0).abs() > 1e-4 && ui.small_button(tr("Reset")).clicked() {
+                    s.zoom = 1.0;
+                    *edit = 1.0;
+                }
+            });
+            ui.end_row();
+
+            section(ui, tr("Keys"));
+            ui.label(tr("Key names"));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.spelling, Spelling::Mixed, tr("Standard"));
+                ui.selectable_value(&mut s.spelling, Spelling::Sharps, tr("Sharps"));
+                ui.selectable_value(&mut s.spelling, Spelling::Flats, tr("Flats"));
+            });
+            ui.end_row();
+            ui.label(tr("Key wheel"));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.wheel, WheelNotation::Camelot, "Camelot");
+                ui.selectable_value(&mut s.wheel, WheelNotation::OpenKey, "Open Key");
+            });
+            ui.end_row();
+
+            section(ui, tr("Tempo"));
+            ui.label(tr("BPM range")).on_hover_text(tr("Doubles or halves detected tempos to fit this range"));
+            let current = TEMPO_FLOORS.iter().find(|f| f.0 == s.tempo_floor).map_or(tr("Custom"), |f| if f.0 == 0.0 { tr("Auto") } else { f.1 });
+            egui::ComboBox::from_id_salt("tempo-range").selected_text(current).show_ui(ui, |ui| {
+                for (v, label) in TEMPO_FLOORS {
+                    ui.selectable_value(&mut s.tempo_floor, v, if v == 0.0 { tr("Auto") } else { label });
+                }
+            });
+            ui.end_row();
+
+            section(ui, tr("Library"));
+            ui.label(tr("Restore tabs on launch"));
+            ui.checkbox(&mut s.restore_session, "");
+            ui.end_row();
+            ui.label(tr("Analysis threads"));
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut s.threads).range(0..=32).custom_formatter(|v, _| {
+                    if v == 0.0 { tr("Auto").to_string() } else { format!("{v:.0}") }
+                }));
+                ui.weak(tr("Takes effect after restart"));
+            });
+            ui.end_row();
+            ui.label(tr("Cache"));
+            ui.horizontal(|ui| {
+                ui.weak(trf("{n} files", &[("n", &group_thousands(cache_n))]));
+                if ui.button(tr("Clear")).clicked() {
+                    clear_cache = true;
+                }
+            });
+            ui.end_row();
+            ui.label(tr("Ratings & tags"));
+            ui.weak(trf("{n} files", &[("n", &group_thousands(lib_n))]));
+            ui.end_row();
+            ui.label(tr("Columns"));
+            if ui.button(tr("Reset layout")).clicked() {
+                reset_columns = true;
+            }
+            ui.end_row();
+
+            section(ui, tr("Updates"));
+            ui.label(tr("Check automatically"));
+            ui.checkbox(&mut s.auto_check_updates, "");
+            ui.end_row();
+            ui.label(tr("Install automatically"));
+            ui.checkbox(&mut s.auto_install_updates, "");
+            ui.end_row();
+            ui.label("");
+            ui.horizontal(|ui| {
+                let busy = matches!(update_state, UpdState::Checking | UpdState::Downloading(_));
+                if ui.add_enabled(!busy, egui::Button::new(tr("Check for Updates"))).clicked() {
+                    check_now = true;
+                }
+                match &update_state {
+                    UpdState::Idle => {}
+                    UpdState::Checking => {
+                        ui.spinner();
+                        ui.weak(tr("Checking…"));
+                    }
+                    UpdState::UpToDate => {
+                        ui.label(RichText::new(format!("✔ {}", tr("Otodori is up to date"))).color(Color32::from_rgb(110, 200, 120)));
+                    }
+                    UpdState::Available(r) => {
+                        ui.label(trf("{v} is available", &[("v", &r.version)]));
+                        if r.asset.is_some() {
+                            if ui.button(tr("Install")).clicked() {
+                                install_now = Some(r.clone());
+                            }
+                        } else {
+                            ui.hyperlink_to(tr("Download"), &r.page);
+                        }
+                    }
+                    UpdState::Downloading(_) => {
+                        ui.spinner();
+                        ui.weak(tr("Downloading…"));
+                    }
+                    UpdState::Installed(v) => {
+                        ui.label(trf("{v} installed", &[("v", v)]));
+                        if ui.button(tr("Restart")).clicked() {
+                            restart_now = true;
+                        }
+                    }
+                    UpdState::Failed(e) => {
+                        ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
+                    }
+                }
+            });
+            ui.end_row();
+        });
+        ui.add_space(10.0);
+        if let Some(dir) = config_dir() {
+            if ui.link(tr("Open data folder")).on_hover_text(dir.display().to_string()).clicked() {
+                open_path(&dir);
+            }
+        }
+
         if clear_cache {
             self.cache.map.clear();
             self.cache.dirty = true;
@@ -1766,11 +2032,8 @@ impl App {
             self.install_update(r);
         }
         if restart_now {
-            self.restart(ctx);
-        }
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_settings = false;
-            self.zoom_edit = None;
+            let ctx = ui.ctx().clone();
+            self.restart(&ctx);
         }
     }
 
@@ -1780,19 +2043,18 @@ impl App {
         let mut save = false;
         let resp = egui::Modal::new(egui::Id::unique("tag-editor")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading("Tags");
+            ui.heading(tr("Tags"));
             ui.weak(&te.title);
             ui.add_space(6.0);
             if !te.file_tags.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("From the file:");
+                    ui.weak(tr("From file"));
                     for t in &te.file_tags {
                         chip(ui, t, false);
                     }
                 });
             }
-            ui.label("Your tags (comma separated)");
-            let r = ui.add(egui::TextEdit::singleline(&mut te.text).desired_width(f32::INFINITY).hint_text("warm-up, vocal, peak time…"));
+            let r = ui.add(egui::TextEdit::singleline(&mut te.text).desired_width(f32::INFINITY).hint_text(tr("Add tags separated by commas")));
             if !r.has_focus() && te.text.is_empty() {
                 r.request_focus();
             }
@@ -1804,7 +2066,7 @@ impl App {
             if !others.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Add:");
+                    ui.weak(tr("Suggestions"));
                     for t in others {
                         if chip(ui, t, true).clicked() {
                             let mut c = current.clone();
@@ -1816,10 +2078,10 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+                if ui.button(tr("Save")).clicked() {
                     save = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     ui.close();
                 }
             });
@@ -1839,6 +2101,7 @@ impl App {
             let path = te.path.clone();
             self.library.update(&path, |m| m.tags = tags);
             self.tag_edit = None;
+            self.data_gen += 1;
         } else if resp.should_close() {
             self.tag_edit = None;
         }
@@ -1859,7 +2122,9 @@ impl App {
         if self.applied.as_ref() == Some(&self.settings) {
             return;
         }
+        self.data_gen += 1;
         let prev = self.applied.clone();
+        i18n::set(self.settings.language.unwrap_or_else(Lang::system));
         if prev.as_ref().map(|p| p.theme) != Some(self.settings.theme) {
             ctx.set_theme(match self.settings.theme {
                 ThemeChoice::System => egui::ThemePreference::System,
@@ -1888,11 +2153,38 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
         self.apply_settings(&ctx);
 
+        // Files from background scans.
+        let mut scanned = 0;
+        while let Ok(msg) = self.scans.try_recv() {
+            match msg {
+                ScanMsg::Batch { tab, files } => {
+                    scanned += files.len();
+                    self.add_rows(tab, files);
+                }
+                ScanMsg::Done { tab } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.scanning = t.scanning.saturating_sub(1);
+                    }
+                    self.data_gen += 1;
+                }
+            }
+            if scanned > 1500 {
+                ctx.request_repaint(); // keep the window responsive; pick up the rest next frame
+                break;
+            }
+        }
+        if self.tabs.iter().any(|t| t.scanning > 0) {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+
         // Results from the workers; a job can have rows in several tabs.
+        let mut got_results = false;
         while let Ok((job, result)) = self.results.try_recv() {
+            got_results = true;
             let state = match result {
                 Ok(a) => State::Done(a),
                 Err(e) => State::Failed(e),
@@ -1905,6 +2197,9 @@ impl eframe::App for App {
                 }
                 row.state = state.clone();
             }
+        }
+        if got_results {
+            self.data_gen += 1;
         }
         self.cache.save(false);
         self.library.save(false);
@@ -1933,25 +2228,35 @@ impl eframe::App for App {
                 .filter(|(i, _)| *i != active)
                 .map(|(i, t)| (i, t.name.clone()))
                 .collect();
+            let data_gen = self.data_gen;
             let settings = &mut self.settings;
             let library = &self.library;
             let drag_col = &mut self.drag_col;
             let tab = &mut self.tabs[active];
 
+            if tab.rows.is_empty() && tab.scanning > 0 {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() / 2.0 - 20.0).max(0.0));
+                    ui.spinner();
+                    ui.weak(tr("Scanning…"));
+                });
+                return;
+            }
             if tab.rows.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("Drop audio files or folders here\n.mp4  .m4a (AAC / ALAC / Atmos)  .flac  .wav  .dsf / .dff (DSD)")
-                            .size(20.0)
-                            .weak(),
-                    );
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() / 2.0 - 40.0).max(0.0));
+                    ui.label(RichText::new(tr("Drop music here")).size(22.0));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(tr("Tracks or folders · MP3, AAC, ALAC, FLAC, WAV, DSD, Dolby Atmos")).weak());
                 });
                 return;
             }
 
             // ---- filter bar
             let pending = tab.rows.iter().filter(|r| matches!(r.state, State::Pending)).count();
-            let tab_tags: Vec<String> = {
+            let tab_tags: Vec<String> = match &tab.tag_cache {
+                Some((g, v)) if *g == data_gen => v.clone(),
+                _ => {
                 let mut v: Vec<String> = Vec::new();
                 for row in &tab.rows {
                     let user = library.get(&row.path);
@@ -1966,40 +2271,40 @@ impl eframe::App for App {
                     }
                 }
                 v.sort_by_key(|t| fold(t));
+                tab.tag_cache = Some((data_gen, v.clone()));
                 v
+                }
             };
             tab.tag_filter.retain(|t| tab_tags.contains(t));
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut tab.search).hint_text("Search title, artist, tag, key…").desired_width(200.0));
+                ui.add(egui::TextEdit::singleline(&mut tab.search).hint_text(tr("Search")).desired_width(180.0));
                 if !tab.search.is_empty() && ui.small_button("×").clicked() {
                     tab.search.clear();
                 }
                 ui.separator();
                 ui.label("BPM");
-                let any = |v: f64, _: std::ops::RangeInclusive<usize>| if v <= 0.0 { "any".to_string() } else { format!("{v:.0}") };
-                ui.add(egui::DragValue::new(&mut tab.bpm_lo).range(0.0..=300.0).speed(0.5).custom_formatter(any))
-                    .on_hover_text("minimum BPM (drag or type; 0 = any)");
+                let any = |v: f64, _: std::ops::RangeInclusive<usize>| if v <= 0.0 { tr("Any").to_string() } else { format!("{v:.0}") };
+                ui.add(egui::DragValue::new(&mut tab.bpm_lo).range(0.0..=300.0).speed(0.5).custom_formatter(any));
                 ui.label("–");
-                ui.add(egui::DragValue::new(&mut tab.bpm_hi).range(0.0..=300.0).speed(0.5).custom_formatter(any))
-                    .on_hover_text("maximum BPM (drag or type; 0 = any)");
+                ui.add(egui::DragValue::new(&mut tab.bpm_hi).range(0.0..=300.0).speed(0.5).custom_formatter(any));
                 ui.separator();
                 let star_text = RichText::new(if tab.star_only { "★" } else { "☆" }).color(if tab.star_only { GOLD } else { ui.visuals().text_color() });
-                ui.toggle_value(&mut tab.star_only, star_text).on_hover_text("starred only");
-                let rating_label = if tab.min_rating == 0 { "Rating: any".to_string() } else { format!("Rating ≥ {}", "★".repeat(tab.min_rating as usize)) };
+                ui.toggle_value(&mut tab.star_only, star_text).on_hover_text(tr("Starred"));
+                let rating_label = if tab.min_rating == 0 { tr("Any rating").to_string() } else { format!("{}+", "★".repeat(tab.min_rating as usize)) };
                 egui::ComboBox::from_id_salt(("min-rating", active)).selected_text(rating_label).width(110.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tab.min_rating, 0, "any");
+                    ui.selectable_value(&mut tab.min_rating, 0, tr("Any rating"));
                     for r in 1..=5u8 {
                         ui.selectable_value(&mut tab.min_rating, r, "★".repeat(r as usize));
                     }
                 });
                 let tag_label = match tab.tag_filter.len() {
-                    0 => "Tags".to_string(),
-                    1 => format!("Tag: {}", tab.tag_filter[0]),
-                    n => format!("Tags: {n}"),
+                    0 => tr("Tags").to_string(),
+                    1 => tab.tag_filter[0].clone(),
+                    n => format!("{} ({n})", tr("Tags")),
                 };
                 ui.menu_button(tag_label, |ui| {
                     if tab_tags.is_empty() {
-                        ui.weak("No tags yet — right-click a track → Edit tags");
+                        ui.weak(tr("No tags yet"));
                     }
                     for t in &tab_tags {
                         let mut on = tab.tag_filter.contains(t);
@@ -2007,26 +2312,27 @@ impl eframe::App for App {
                             if on { tab.tag_filter.push(t.clone()) } else { tab.tag_filter.retain(|x| x != t) }
                         }
                     }
-                    if !tab.tag_filter.is_empty() && ui.button("Clear tag filter").clicked() {
+                    if !tab.tag_filter.is_empty() && ui.button(tr("Clear filter")).clicked() {
                         tab.tag_filter.clear();
                         ui.close();
                     }
                 });
                 ui.separator();
-                ui.label("Speed");
+                ui.label(tr("Speed"));
                 ui.add(egui::DragValue::new(&mut tab.speed).range(-50.0..=100.0).speed(0.1).fixed_decimals(1).suffix(" %"))
-                    .on_hover_text("play every track this much faster or slower: BPM and key are shown as they would sound");
+                    .on_hover_text(tr("Preview tempo and key at a different playback speed"));
                 if tab.speed != 0.0 {
-                    let st = 12.0 * (1.0 + tab.speed / 100.0).log2();
-                    ui.weak(if tab.key_lock { "key locked".to_string() } else { format!("{st:+.2} st") });
-                    if ui.small_button("reset").clicked() {
+                    if !tab.key_lock {
+                        let st = 12.0 * (1.0 + tab.speed / 100.0).log2();
+                        ui.weak(format!("{st:+.2} st"));
+                    }
+                    if ui.small_button(tr("Reset")).clicked() {
                         tab.speed = 0.0;
                     }
                 }
-                ui.checkbox(&mut tab.key_lock, "Key lock")
-                    .on_hover_text("on: changing speed keeps the key (like key lock on a deck)\noff: speeding up raises the key");
+                ui.checkbox(&mut tab.key_lock, tr("Key lock")).on_hover_text(tr("Keep the original key when changing speed"));
                 ui.separator();
-                ui.menu_button("Columns", |ui| {
+                ui.menu_button(tr("Columns"), |ui| {
                     let mut cols = settings.visible();
                     for (col, _, id, _, _) in COLS {
                         if id.is_empty() {
@@ -2043,12 +2349,13 @@ impl eframe::App for App {
                         }
                     }
                 });
-                if ui.button("Clear").clicked() {
+                if ui.button(tr("Clear list")).clicked() {
                     action = Some(Action::Clear);
                 }
-                if pending > 0 {
-                    ui.spinner();
-                    ui.label(format!("analysing {pending}…"));
+                if tab.scanning > 0 {
+                    ui.weak(tr("Scanning…"));
+                } else if pending > 0 {
+                    ui.weak(trf("Analyzing {n}…", &[("n", &group_thousands(pending))]));
                 }
             });
 
@@ -2064,7 +2371,22 @@ impl eframe::App for App {
                 tab.reference = None;
             }
 
-            // ---- filter + sort
+            // ---- filter + sort (rebuilt only when an input changes)
+            let view_key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                data_gen.hash(&mut h);
+                tab.search.hash(&mut h);
+                (tab.bpm_lo.to_bits(), tab.bpm_hi.to_bits(), tab.speed.to_bits(), tab.tolerance.to_bits()).hash(&mut h);
+                (tab.star_only, tab.min_rating, &tab.tag_filter, tab.key_lock, tab.reference, tab.half_double, tab.key_match).hash(&mut h);
+                tab.sort.map(|(c, a)| (c as u8, a)).hash(&mut h);
+                h.finish()
+            };
+            let cached = match tab.view.take() {
+                Some((k, v)) if k == view_key => Some(v),
+                _ => None,
+            };
+            let items: Vec<Item> = if let Some(v) = cached { v } else {
             let needle = fold(tab.search.trim());
             let mut items: Vec<Item> = Vec::new();
             for (idx, row) in tab.rows.iter().enumerate() {
@@ -2146,11 +2468,13 @@ impl eframe::App for App {
                 }),
                 None => {}
             }
+            items
+            };
 
             if let Some((r, title, artist)) = &ref_eff {
                 ui.horizontal_wrapped(|ui| {
                     let who = if artist.is_empty() { title.clone() } else { format!("{artist} – {title}") };
-                    ui.label(RichText::new("Matching").strong().color(ACCENT));
+                    ui.label(RichText::new(tr("Mixing with")).strong().color(ACCENT));
                     ui.label(RichText::new(format!(
                         "{who}   {:.1} BPM · {} · {}",
                         r.bpm,
@@ -2158,27 +2482,29 @@ impl eframe::App for App {
                         settings.wheel(r.tonic, r.minor)
                     )).strong());
                     ui.separator();
-                    ui.label("tempo within ±");
+                    ui.label(tr("Tempo ±"));
                     ui.add(egui::DragValue::new(&mut tab.tolerance).range(0.0..=50.0).speed(0.1).fixed_decimals(1).suffix(" %"));
-                    ui.checkbox(&mut tab.half_double, "½ / 2× tempo").on_hover_text("also match tracks at half or double the tempo");
-                    ui.checkbox(&mut tab.key_match, "compatible key only")
-                        .on_hover_text("same Camelot number, or one step away with the same letter");
-                    if ui.button("Open in new tab").clicked() {
+                    ui.checkbox(&mut tab.half_double, tr("Half/double time"));
+                    ui.checkbox(&mut tab.key_match, tr("Harmonic keys only"));
+                    if ui.button(tr("Open as tab")).clicked() {
                         action = Some(Action::MatchesToTab(items.iter().map(|it| tab.rows[it.idx].uid).collect()));
                     }
-                    if ui.button("Stop matching").clicked() {
+                    if ui.button(tr("Done")).clicked() {
                         action = Some(Action::SetReference(None));
                     }
                 });
             }
             ui.horizontal(|ui| {
                 let shown_bytes: u64 = items.iter().map(|it| tab.rows[it.idx].size).sum();
-                ui.weak(format!(
-                    "{} of {} shown · {} · click a header to sort · drag a header to reorder · right-click a row for more",
-                    items.len(),
-                    tab.rows.len(),
-                    fmt_size(shown_bytes)
-                ));
+                let size = fmt_size(shown_bytes);
+                ui.weak(if items.len() == tab.rows.len() {
+                    trf("{total} tracks · {size}", &[("total", &tab.rows.len().to_string()), ("size", &size)])
+                } else {
+                    trf(
+                        "{shown} of {total} tracks · {size}",
+                        &[("shown", &items.len().to_string()), ("total", &tab.rows.len().to_string()), ("size", &size)],
+                    )
+                });
             });
             ui.separator();
 
@@ -2258,6 +2584,7 @@ impl eframe::App for App {
                 });
             });
             tab.sort = sort;
+            tab.view = Some((view_key, items));
 
             // ---- drag a header onto another to reorder the columns
             if let Some(dragged) = *drag_col {
@@ -2304,11 +2631,24 @@ impl eframe::App for App {
             painter.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
             let folders: Vec<String> = hovering.iter().filter(|p| p.is_dir()).filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
             let msg = match folders.len() {
-                0 => format!("Drop to analyse into “{}”", self.tabs[self.active].name),
-                1 => format!("Drop to open “{}” as a tab", analyze::clean_text(&folders[0])),
-                n => format!("Drop to open {n} folders as tabs"),
+                0 => trf("Add to “{tab}”", &[("tab", &self.tabs[self.active].name)]),
+                1 => trf("Open “{name}”", &[("name", &analyze::clean_text(&folders[0]))]),
+                n => trf("Open {n} folders", &[("n", &n.to_string())]),
             };
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(26.0), Color32::WHITE);
+        }
+        // OTODORI_PROFILE=1 prints the slowest frame each second (for performance testing).
+        if std::env::var_os("OTODORI_PROFILE").is_some() {
+            let ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+            let (worst, since) = &mut self.profile;
+            *worst = worst.max(ms);
+            if since.elapsed() > Duration::from_secs(1) {
+                let rows: usize = self.tabs.iter().map(|t| t.rows.len()).sum();
+                let pending: usize = self.tabs.iter().flat_map(|t| &t.rows).filter(|r| matches!(r.state, State::Pending)).count();
+                eprintln!("slowest frame {:.1} ms · {rows} rows · {pending} pending", *worst);
+                *worst = 0.0;
+                *since = Instant::now();
+            }
         }
     }
 }
@@ -2335,7 +2675,7 @@ fn copyable(ui: &mut egui::Ui, text: String, shifted: bool, out: &mut Vec<egui::
     if shifted {
         rich = rich.color(Color32::from_rgb(240, 160, 90));
     }
-    let r = ui.add(egui::Label::new(rich).selectable(false).sense(egui::Sense::click())).on_hover_text("click to copy");
+    let r = ui.add(egui::Label::new(rich).selectable(false).sense(egui::Sense::click())).on_hover_text(tr("Click to copy"));
     if r.clicked() {
         ui.ctx().copy_text(text);
     }
@@ -2361,7 +2701,7 @@ fn cell(
             if r.clicked() {
                 *action = Some(Action::ToggleStar(row.path.clone()));
             }
-            out.push(r.on_hover_text(if item.user.star { "unstar" } else { "star" }));
+            out.push(r);
             return;
         }
         Col::Rating => {
@@ -2376,7 +2716,7 @@ fn cell(
                     let new = if !item.file_rating && item.rating == s { 0 } else { s };
                     *action = Some(Action::SetRating(row.path.clone(), new));
                 }
-                let r = if item.file_rating { r.on_hover_text("rating from the file's tags · click to set your own") } else { r };
+                let r = if item.file_rating { r.on_hover_text(tr("Rating from file")) } else { r };
                 out.push(r);
             }
             return;
@@ -2414,7 +2754,7 @@ fn cell(
                 any = true;
             }
             if !any {
-                let r = ui.add(egui::Label::new(RichText::new("+ tag").weak().size(12.0)).selectable(false).sense(egui::Sense::click()));
+                let r = ui.add(egui::Label::new(RichText::new(format!("+ {}", tr("Add tag"))).weak().size(12.0)).selectable(false).sense(egui::Sense::click()));
                 out.push(r);
             }
             if out.iter().rev().take(item.user.tags.len() + file_tags.len() + 1).any(|r| r.clicked()) {
@@ -2430,11 +2770,11 @@ fn cell(
             match col {
                 Col::Bpm => match state {
                     State::Failed(err) => {
-                        let text = RichText::new("error").color(ui.visuals().error_fg_color);
+                        let text = RichText::new(tr("Failed")).color(ui.visuals().error_fg_color);
                         ui.add(egui::Label::new(text).selectable(false)).on_hover_text(err);
                     }
                     _ => {
-                        ui.spinner();
+                        ui.weak("…");
                     }
                 },
                 Col::Title | Col::File => plain(ui, row.name.as_str()),
@@ -2482,6 +2822,11 @@ fn cell(
     }
 }
 
+fn pick(ui: &mut egui::Ui, action: &mut Option<Action>, a: Action) {
+    *action = Some(a);
+    ui.close();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn row_menu(
     ui: &mut egui::Ui,
@@ -2495,22 +2840,20 @@ fn row_menu(
 ) {
     if let (State::Done(a), Some(e)) = (&row.state, &item.eff) {
         if reference == Some(row.uid) {
-            if ui.button("Stop matching").clicked() {
-                *action = Some(Action::SetReference(None));
-                ui.close();
+            if ui.button(tr("Stop mixing")).clicked() {
+                pick(ui, action, Action::SetReference(None));
             }
-        } else if ui.button("Find songs that mix with this").clicked() {
-            *action = Some(Action::SetReference(Some(row.uid)));
-            ui.close();
+        } else if ui.button(tr("Find compatible tracks")).clicked() {
+            pick(ui, action, Action::SetReference(Some(row.uid)));
         }
         ui.separator();
         let key = settings.key_name(e.tonic, e.minor);
         let wheel = settings.wheel(e.tonic, e.minor);
-        if ui.button("Copy BPM, key and wheel").clicked() {
+        if ui.button(tr("Copy BPM & key")).clicked() {
             ui.ctx().copy_text(format!("{:.1} BPM  {key}  {wheel}", e.bpm));
             ui.close();
         }
-        if ui.button("Copy full row").clicked() {
+        if ui.button(tr("Copy details")).clicked() {
             ui.ctx().copy_text(format!(
                 "{:.1}\t{key}\t{wheel}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 e.bpm, fmt_duration(a.duration), a.tier, a.quality, a.title, a.artist, a.album, row.name
@@ -2519,59 +2862,42 @@ fn row_menu(
         }
     }
     if let State::Failed(e) = &row.state {
-        if ui.button("Copy error message").clicked() {
+        if ui.button(tr("Copy error")).clicked() {
             ui.ctx().copy_text(e.clone());
             ui.close();
         }
     }
     ui.separator();
-    let star = if item.user.star { "Unstar" } else { "Star" };
-    if ui.button(star).clicked() {
-        *action = Some(Action::ToggleStar(row.path.clone()));
-        ui.close();
+    if ui.button(if item.user.star { tr("Unstar") } else { tr("Star") }).clicked() {
+        pick(ui, action, Action::ToggleStar(row.path.clone()));
     }
-    ui.menu_button("Rate", |ui| {
+    ui.menu_button(tr("Rate"), |ui| {
         for r in (1..=5u8).rev() {
             if ui.button("★".repeat(r as usize)).clicked() {
                 *action = Some(Action::SetRating(row.path.clone(), r));
                 ui.close();
             }
         }
-        if ui.button("Clear my rating").clicked() {
+        ui.separator();
+        if ui.button(tr("Clear rating")).clicked() {
             *action = Some(Action::SetRating(row.path.clone(), 0));
             ui.close();
         }
     });
-    if ui.button("Edit tags…").clicked() {
-        *action = Some(Action::EditTags(row.path.clone()));
-        ui.close();
-    }
-    ui.separator();
-    if !matches!(row.state, State::Pending) && ui.button("Re-analyse").on_hover_text("ignore the cached result").clicked() {
-        *action = Some(Action::Reanalyze(row.uid));
-        ui.close();
-    }
-    if ui.button("Copy file path").clicked() {
-        ui.ctx().copy_text(row.path.display().to_string());
-        ui.close();
-    }
-    if ui.button(REVEAL_LABEL).clicked() {
-        reveal(&row.path);
-        ui.close();
+    if ui.button(tr("Edit tags…")).clicked() {
+        pick(ui, action, Action::EditTags(row.path.clone()));
     }
     if let Some(e) = &item.eff {
         ui.separator();
-        if ui.button(format!("Double BPM ({:.1})", e.bpm * 2.0)).clicked() {
-            *action = Some(Action::ScaleBpm(row.uid, 2.0));
-            ui.close();
+        if ui.button(format!("BPM ×2  ({:.1})", e.bpm * 2.0)).clicked() {
+            pick(ui, action, Action::ScaleBpm(row.uid, 2.0));
         }
-        if ui.button(format!("Halve BPM ({:.1})", e.bpm / 2.0)).clicked() {
-            *action = Some(Action::ScaleBpm(row.uid, 0.5));
-            ui.close();
+        if ui.button(format!("BPM ÷2  ({:.1})", e.bpm / 2.0)).clicked() {
+            pick(ui, action, Action::ScaleBpm(row.uid, 0.5));
         }
     }
     ui.separator();
-    for (label, remove) in [("Copy to tab", false), ("Move to tab", true)] {
+    for (label, remove) in [(tr("Copy to tab"), false), (tr("Move to tab"), true)] {
         ui.menu_button(label, |ui| {
             for (i, name) in tabs {
                 if ui.button(name).clicked() {
@@ -2579,20 +2905,33 @@ fn row_menu(
                     ui.close();
                 }
             }
-            if ui.button("New tab").clicked() {
+            if !tabs.is_empty() {
+                ui.separator();
+            }
+            if ui.button(tr("New tab")).clicked() {
                 *action = Some(Action::Send { uid: row.uid, to: Target::New, remove });
                 ui.close();
             }
         });
     }
     ui.separator();
-    if ui.button("Remove from list").clicked() {
-        *action = Some(Action::Remove(row.uid));
+    if ui.button(tr(REVEAL_LABEL)).clicked() {
+        reveal(&row.path);
         ui.close();
     }
-    if any_errors && ui.button("Remove all errors").clicked() {
-        *action = Some(Action::RemoveErrors);
+    if ui.button(tr("Copy file path")).clicked() {
+        ui.ctx().copy_text(row.path.display().to_string());
         ui.close();
+    }
+    if !matches!(row.state, State::Pending) && ui.button(tr("Re-analyze")).clicked() {
+        pick(ui, action, Action::Reanalyze(row.uid));
+    }
+    ui.separator();
+    if ui.button(tr("Remove")).clicked() {
+        pick(ui, action, Action::Remove(row.uid));
+    }
+    if any_errors && ui.button(tr("Remove failed tracks")).clicked() {
+        pick(ui, action, Action::RemoveErrors);
     }
 }
 

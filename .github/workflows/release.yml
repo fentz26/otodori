@@ -13,10 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: otodori-macos-arm64
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: otodori-macos-x64
           - os: ubuntu-22.04
@@ -27,7 +27,7 @@ jobs:
             asset: otodori-windows-x64.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

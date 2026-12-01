@@ -1,0 +1,236 @@
+//! Interface languages. Strings are looked up by their English text.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    En,
+    Ko,
+    ZhHans,
+    ZhHant,
+    Ja,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [Lang::En, Lang::Ko, Lang::ZhHans, Lang::ZhHant, Lang::Ja];
+
+    /// The language's name in that language.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::Ko => "한국어",
+            Lang::ZhHans => "简体中文",
+            Lang::ZhHant => "繁體中文",
+            Lang::Ja => "日本語",
+        }
+    }
+
+    /// Best match for the operating system's language.
+    pub fn system() -> Lang {
+        let loc = sys_locale::get_locale().unwrap_or_default().to_ascii_lowercase();
+        if loc.starts_with("ko") {
+            Lang::Ko
+        } else if loc.starts_with("ja") {
+            Lang::Ja
+        } else if loc.starts_with("zh") {
+            let hant = ["hant", "-tw", "-hk", "-mo", "_tw", "_hk", "_mo"].iter().any(|t| loc.contains(t));
+            if hant { Lang::ZhHant } else { Lang::ZhHans }
+        } else {
+            Lang::En
+        }
+    }
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+pub fn current() -> Lang {
+    Lang::ALL[CURRENT.load(Ordering::Relaxed) as usize % Lang::ALL.len()]
+}
+
+/// Translates an English interface string; unknown strings stay English.
+pub fn tr(en: &'static str) -> &'static str {
+    let idx = match current() {
+        Lang::En => return en,
+        Lang::Ko => 0,
+        Lang::ZhHans => 1,
+        Lang::ZhHant => 2,
+        Lang::Ja => 3,
+    };
+    table().get(en).map_or(en, |t| t[idx])
+}
+
+/// tr() with {name} placeholders filled in.
+pub fn trf(en: &'static str, args: &[(&str, &str)]) -> String {
+    let mut s = tr(en).to_string();
+    for (k, v) in args {
+        s = s.replace(&format!("{{{k}}}"), v);
+    }
+    s
+}
+
+fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
+    static T: OnceLock<HashMap<&'static str, [&'static str; 4]>> = OnceLock::new();
+    T.get_or_init(|| STRINGS.iter().map(|(en, t)| (*en, *t)).collect())
+}
+
+/// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
+const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Scanning…", ["스캔 중…", "正在扫描…", "正在掃描…", "スキャン中…"]),
+    ("Settings", ["설정", "设置", "設定", "設定"]),
+    ("New tab", ["새 탭", "新建标签页", "新增分頁", "新規タブ"]),
+    ("Rename", ["이름 변경", "重命名", "重新命名", "名前を変更"]),
+    ("Color", ["색상", "颜色", "顏色", "カラー"]),
+    ("Custom", ["사용자 지정", "自定义", "自訂", "カスタム"]),
+    ("None", ["없음", "无", "無", "なし"]),
+    ("Close tab", ["탭 닫기", "关闭标签页", "關閉分頁", "タブを閉じる"]),
+    ("Close other tabs", ["다른 탭 닫기", "关闭其他标签页", "關閉其他分頁", "他のタブを閉じる"]),
+    ("{n} tracks", ["{n}곡", "{n} 首", "{n} 首", "{n} 曲"]),
+    ("{n} analyzing", ["{n}곡 분석 중", "{n} 首分析中", "{n} 首分析中", "{n} 曲を分析中"]),
+    ("Drop music here", ["여기에 음악을 끌어다 놓으세요", "将音乐拖到这里", "將音樂拖曳到這裡", "ここに音楽をドロップ"]),
+    ("Tracks or folders · MP3, AAC, ALAC, FLAC, WAV, DSD, Dolby Atmos", ["트랙 또는 폴더 · MP3, AAC, ALAC, FLAC, WAV, DSD, Dolby Atmos", "单曲或文件夹 · MP3、AAC、ALAC、FLAC、WAV、DSD、杜比全景声", "單曲或資料夾 · MP3、AAC、ALAC、FLAC、WAV、DSD、杜比全景聲", "トラックまたはフォルダ · MP3、AAC、ALAC、FLAC、WAV、DSD、Dolby Atmos"]),
+    ("Add to “{tab}”", ["“{tab}”에 추가", "添加到“{tab}”", "加入「{tab}」", "「{tab}」に追加"]),
+    ("Open “{name}”", ["“{name}” 열기", "打开“{name}”", "開啟「{name}」", "「{name}」を開く"]),
+    ("Open {n} folders", ["폴더 {n}개 열기", "打开 {n} 个文件夹", "開啟 {n} 個資料夾", "{n} 個のフォルダを開く"]),
+    ("Search", ["검색", "搜索", "搜尋", "検索"]),
+    ("Any", ["전체", "不限", "不限", "指定なし"]),
+    ("Starred", ["즐겨찾기", "星标", "星號", "スター付き"]),
+    ("Any rating", ["모든 평점", "不限评分", "不限評分", "すべての評価"]),
+    ("Tags", ["태그", "标签", "標籤", "タグ"]),
+    ("No tags yet", ["아직 태그가 없습니다", "暂无标签", "尚無標籤", "タグはまだありません"]),
+    ("Clear filter", ["필터 지우기", "清除筛选", "清除篩選", "フィルタを解除"]),
+    ("Speed", ["속도", "速度", "速度", "速度"]),
+    ("Preview tempo and key at a different playback speed", ["다른 재생 속도에서의 템포와 키 미리보기", "预览不同播放速度下的速度与调性", "預覽不同播放速度下的速度與調性", "再生速度を変えたときのテンポとキーをプレビュー"]),
+    ("Key lock", ["키 고정", "锁定调性", "鎖定調性", "キーロック"]),
+    ("Keep the original key when changing speed", ["속도를 바꿔도 원래 키 유지", "改变速度时保持原调", "改變速度時保持原調", "速度を変えても元のキーを保持"]),
+    ("Reset", ["초기화", "重置", "重設", "リセット"]),
+    ("Columns", ["열", "列", "欄位", "列"]),
+    ("Clear list", ["목록 비우기", "清空列表", "清空列表", "リストを消去"]),
+    ("Analyzing {n}…", ["{n}곡 분석 중…", "正在分析 {n} 首…", "正在分析 {n} 首…", "{n} 曲を分析中…"]),
+    ("{shown} of {total} tracks · {size}", ["{total}곡 중 {shown}곡 · {size}", "{shown} / {total} 首 · {size}", "{shown} / {total} 首 · {size}", "{total} 曲中 {shown} 曲 · {size}"]),
+    ("{total} tracks · {size}", ["{total}곡 · {size}", "{total} 首 · {size}", "{total} 首 · {size}", "{total} 曲 · {size}"]),
+    ("Mixing with", ["믹스 기준", "混音参照", "混音參照", "ミックス相手"]),
+    ("Tempo ±", ["템포 ±", "速度 ±", "速度 ±", "テンポ ±"]),
+    ("Half/double time", ["하프/더블 타임", "半速/倍速", "半速/倍速", "ハーフ/ダブルタイム"]),
+    ("Harmonic keys only", ["하모닉 키만", "仅限和谐调", "僅限和諧調", "ハーモニックキーのみ"]),
+    ("Open as tab", ["탭으로 열기", "在标签页中打开", "在分頁中開啟", "タブで開く"]),
+    ("Done", ["완료", "完成", "完成", "完了"]),
+    ("Key", ["키", "调性", "調性", "キー"]),
+    ("Tempo Δ", ["템포 Δ", "速度差", "速度差", "テンポ差"]),
+    ("Key after", ["변경 후 키", "变速后调性", "變速後調性", "変更後のキー"]),
+    ("Length", ["길이", "时长", "時長", "長さ"]),
+    ("Rating", ["평점", "评分", "評分", "評価"]),
+    ("Quality", ["음질", "音质", "音質", "音質"]),
+    ("Format", ["포맷", "格式", "格式", "フォーマット"]),
+    ("Title", ["제목", "标题", "標題", "タイトル"]),
+    ("Artist", ["아티스트", "艺人", "藝人", "アーティスト"]),
+    ("Album", ["앨범", "专辑", "專輯", "アルバム"]),
+    ("File", ["파일", "文件", "檔案", "ファイル"]),
+    ("Size", ["크기", "大小", "大小", "サイズ"]),
+    ("Codec", ["코덱", "编码", "編碼", "コーデック"]),
+    ("Sample rate", ["샘플레이트", "采样率", "取樣率", "サンプルレート"]),
+    ("Bit depth", ["비트 깊이", "位深", "位元深度", "ビット深度"]),
+    ("Channels", ["채널", "声道", "聲道", "チャンネル"]),
+    ("Bitrate", ["비트레이트", "码率", "位元率", "ビットレート"]),
+    ("Year", ["연도", "年份", "年份", "年"]),
+    ("Genre", ["장르", "流派", "類型", "ジャンル"]),
+    ("Folder", ["폴더", "文件夹", "資料夾", "フォルダ"]),
+    ("Modified", ["수정일", "修改日期", "修改日期", "更新日"]),
+    ("Path", ["경로", "路径", "路徑", "パス"]),
+    ("Find compatible tracks", ["어울리는 트랙 찾기", "查找可混音的曲目", "尋找可混音的曲目", "相性の良いトラックを探す"]),
+    ("Stop mixing", ["믹스 종료", "停止混音参照", "停止混音參照", "ミックスを終了"]),
+    ("Copy BPM & key", ["BPM 및 키 복사", "复制 BPM 与调性", "複製 BPM 與調性", "BPM とキーをコピー"]),
+    ("Copy details", ["상세 정보 복사", "复制详细信息", "複製詳細資訊", "詳細をコピー"]),
+    ("Copy error", ["오류 복사", "复制错误信息", "複製錯誤訊息", "エラーをコピー"]),
+    ("Star", ["즐겨찾기", "加星标", "加星號", "スターを付ける"]),
+    ("Unstar", ["즐겨찾기 해제", "取消星标", "取消星號", "スターを外す"]),
+    ("Rate", ["평점 주기", "评分", "評分", "評価"]),
+    ("Clear rating", ["평점 지우기", "清除评分", "清除評分", "評価を消去"]),
+    ("Edit tags…", ["태그 편집…", "编辑标签…", "編輯標籤…", "タグを編集…"]),
+    ("Re-analyze", ["다시 분석", "重新分析", "重新分析", "再分析"]),
+    ("Copy file path", ["파일 경로 복사", "复制文件路径", "複製檔案路徑", "ファイルパスをコピー"]),
+    ("Show in Finder", ["Finder에서 보기", "在访达中显示", "在 Finder 中顯示", "Finder で表示"]),
+    ("Show in Explorer", ["탐색기에서 보기", "在资源管理器中显示", "在檔案總管中顯示", "エクスプローラーで表示"]),
+    ("Show in folder", ["폴더에서 보기", "在文件夹中显示", "在資料夾中顯示", "フォルダで表示"]),
+    ("Copy to tab", ["탭에 복사", "复制到标签页", "複製到分頁", "タブにコピー"]),
+    ("Move to tab", ["탭으로 이동", "移动到标签页", "移動到分頁", "タブに移動"]),
+    ("Remove", ["제거", "移除", "移除", "削除"]),
+    ("Remove failed tracks", ["실패한 트랙 제거", "移除失败的曲目", "移除失敗的曲目", "失敗したトラックを削除"]),
+    ("Click to copy", ["클릭하여 복사", "点击复制", "點擊複製", "クリックでコピー"]),
+    ("Rating from file", ["파일의 평점", "文件自带评分", "檔案內建評分", "ファイルの評価"]),
+    ("Add tag", ["태그 추가", "添加标签", "新增標籤", "タグを追加"]),
+    ("Failed", ["실패", "失败", "失敗", "失敗"]),
+    ("Update to {v}", ["{v} 업데이트", "更新到 {v}", "更新至 {v}", "{v} にアップデート"]),
+    ("Updating… {p}%", ["업데이트 중… {p}%", "正在更新… {p}%", "正在更新… {p}%", "アップデート中… {p}%"]),
+    ("Restart to update", ["재시작하여 업데이트", "重启以完成更新", "重新啟動以完成更新", "再起動してアップデート"]),
+    ("Version {v}", ["버전 {v}", "版本 {v}", "版本 {v}", "バージョン {v}"]),
+    ("Appearance", ["모양", "外观", "外觀", "外観"]),
+    ("Theme", ["테마", "主题", "主題", "テーマ"]),
+    ("System", ["시스템", "跟随系统", "跟隨系統", "システム"]),
+    ("Dark", ["다크", "深色", "深色", "ダーク"]),
+    ("Light", ["라이트", "浅色", "淺色", "ライト"]),
+    ("Zoom", ["확대/축소", "缩放", "縮放", "ズーム"]),
+    ("Language", ["언어", "语言", "語言", "言語"]),
+    ("Keys", ["키", "调性", "調性", "キー"]),
+    ("Key names", ["키 표기", "调名", "調名", "キー表記"]),
+    ("Standard", ["기본", "标准", "標準", "標準"]),
+    ("Sharps", ["샤프", "升号", "升記號", "シャープ"]),
+    ("Flats", ["플랫", "降号", "降記號", "フラット"]),
+    ("Key wheel", ["키 휠", "调性轮", "調性輪", "キーホイール"]),
+    ("Tempo", ["템포", "速度", "速度", "テンポ"]),
+    ("BPM range", ["BPM 범위", "BPM 范围", "BPM 範圍", "BPM 範囲"]),
+    ("Auto", ["자동", "自动", "自動", "自動"]),
+    ("Doubles or halves detected tempos to fit this range", ["감지된 템포를 이 범위에 맞게 2배 또는 절반으로 조정합니다", "将检测到的速度加倍或减半以落入此范围", "將偵測到的速度加倍或減半以落入此範圍", "検出したテンポを2倍または半分にしてこの範囲に収めます"]),
+    ("Library", ["라이브러리", "资料库", "資料庫", "ライブラリ"]),
+    ("Restore tabs on launch", ["실행 시 탭 복원", "启动时恢复标签页", "啟動時還原分頁", "起動時にタブを復元"]),
+    ("Analysis threads", ["분석 스레드", "分析线程", "分析執行緒", "分析スレッド"]),
+    ("Takes effect after restart", ["재시작 후 적용", "重启后生效", "重新啟動後生效", "再起動後に反映"]),
+    ("Cache", ["캐시", "缓存", "快取", "キャッシュ"]),
+    ("Clear", ["지우기", "清除", "清除", "消去"]),
+    ("Ratings & tags", ["평점 및 태그", "评分与标签", "評分與標籤", "評価とタグ"]),
+    ("Reset layout", ["레이아웃 초기화", "重置布局", "重設版面", "レイアウトをリセット"]),
+    ("Updates", ["업데이트", "更新", "更新", "アップデート"]),
+    ("Check automatically", ["자동으로 확인", "自动检查", "自動檢查", "自動で確認"]),
+    ("Install automatically", ["자동으로 설치", "自动安装", "自動安裝", "自動でインストール"]),
+    ("Check for Updates", ["업데이트 확인", "检查更新", "檢查更新", "アップデートを確認"]),
+    ("Checking…", ["확인 중…", "正在检查…", "正在檢查…", "確認中…"]),
+    ("Otodori is up to date", ["최신 버전입니다", "已是最新版本", "已是最新版本", "最新バージョンです"]),
+    ("{v} is available", ["{v} 사용 가능", "{v} 现已推出", "{v} 現已推出", "{v} が利用可能です"]),
+    ("Install", ["설치", "安装", "安裝", "インストール"]),
+    ("Download", ["다운로드", "下载", "下載", "ダウンロード"]),
+    ("Downloading…", ["다운로드 중…", "正在下载…", "正在下載…", "ダウンロード中…"]),
+    ("{v} installed", ["{v} 설치됨", "已安装 {v}", "已安裝 {v}", "{v} をインストールしました"]),
+    ("Restart", ["재시작", "重启", "重新啟動", "再起動"]),
+    ("Open data folder", ["데이터 폴더 열기", "打开数据文件夹", "開啟資料夾", "データフォルダを開く"]),
+    ("Save", ["저장", "保存", "儲存", "保存"]),
+    ("Cancel", ["취소", "取消", "取消", "キャンセル"]),
+    ("From file", ["파일에서", "来自文件", "來自檔案", "ファイルから"]),
+    ("Add tags separated by commas", ["쉼표로 구분하여 태그 입력", "输入标签，用逗号分隔", "輸入標籤，以逗號分隔", "カンマ区切りでタグを入力"]),
+    ("Suggestions", ["추천", "建议", "建議", "候補"]),
+    ("{n} files", ["{n}개 파일", "{n} 个文件", "{n} 個檔案", "{n} ファイル"]),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_is_translated_and_keeps_placeholders() {
+        for (en, t) in STRINGS {
+            let holes: Vec<&str> = en.match_indices('{').map(|(i, _)| &en[i..i + en[i..].find('}').unwrap() + 1]).collect();
+            for s in t {
+                assert!(!s.is_empty(), "{en}");
+                for h in &holes {
+                    assert!(s.contains(h), "{en} → {s} lost {h}");
+                }
+            }
+        }
+    }
+}
