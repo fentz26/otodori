@@ -4764,6 +4764,21 @@ impl App {
                                 let style = spatial::SpatialStyle { line: pal.border, dot: pal.muted, glow: pal.text, text: pal.text };
                                 let r = ui.scope(|ui| spatial::show(ui, &speakers, &levels, &style, ui.available_width())).response;
                                 let r = ui.interact(r.rect, egui::Id::unique("spatial-open"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Open in full view"));
+                                // Says it opens: a soft wash on hover and an expand mark in the corner.
+                                let hot = ui.ctx().animate_bool_with_time(egui::Id::unique("spatial-open-h"), r.hovered(), 0.12);
+                                if hot > 0.0 {
+                                    ui.painter().rect_filled(r.rect, 8.0, pal.hover.gamma_multiply(hot));
+                                }
+                                let c = egui::pos2(r.rect.right() - 12.0, r.rect.top() + 12.0);
+                                let s = egui::Stroke::new(1.3, if r.hovered() { pal.text } else { pal.muted });
+                                let (a, b) = (3.0, 6.0);
+                                // Two corner arrows pointing out (↗ ↙), as macOS's full-screen mark.
+                                ui.painter().line_segment([c + egui::vec2(-a, a), c + egui::vec2(b - a, -(b - a))], s);
+                                ui.painter().line_segment([c + egui::vec2(b - a - 4.0, -(b - a)), c + egui::vec2(b - a, -(b - a))], s);
+                                ui.painter().line_segment([c + egui::vec2(b - a, -(b - a)), c + egui::vec2(b - a, -(b - a) + 4.0)], s);
+                                ui.painter().line_segment([c + egui::vec2(a, -a), c + egui::vec2(-(b - a), b - a)], s);
+                                ui.painter().line_segment([c + egui::vec2(-(b - a) + 4.0, b - a), c + egui::vec2(-(b - a), b - a)], s);
+                                ui.painter().line_segment([c + egui::vec2(-(b - a), b - a), c + egui::vec2(-(b - a), b - a - 4.0)], s);
                                 if r.clicked() {
                                     open_room = true;
                                 }
@@ -5328,6 +5343,8 @@ impl eframe::App for App {
         let card_left = if self.settings.sidebar_hover { 8 } else { 0 };
 
         // The 3D spatial view of the selected (or playing) song.
+        // Opened later in this frame (by the details panel) means no data yet; that's not a reason to close it.
+        let room_was_open = self.room_open;
         let room_data: Option<(Vec<spatial::Speaker>, Vec<f32>, String)> = if self.room_open {
             let focus = self
                 .selected
@@ -6154,7 +6171,7 @@ impl eframe::App for App {
             self.play(p);
         }
         self.room_view = room_view;
-        if room_closed || (self.room_open && room_data.is_none()) {
+        if room_closed || (room_was_open && room_data.is_none()) {
             self.room_open = false;
         }
 
