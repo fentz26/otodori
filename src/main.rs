@@ -486,6 +486,44 @@ fn install_crash_log() {
     }));
 }
 
+/// How far the window buttons move into the top bar's row when the sidebar is hidden.
+const LIGHTS_DX: f64 = 6.0;
+const LIGHTS_DY: f64 = 17.0;
+
+/// Moves the window buttons by (dx, dy) points from where macOS puts them (0, 0 = back home),
+/// so they can sit inside the floating sidebar card.
+#[cfg(target_os = "macos")]
+fn offset_window_buttons(frame: &eframe::Frame, dx: f64, dy: f64) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use objc2_foundation::NSPoint;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    static HOME: std::sync::Mutex<Option<[(f64, f64); 3]>> = std::sync::Mutex::new(None);
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let Some(window) = view.window() else { return };
+    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
+    let mut home = HOME.lock().unwrap_or_else(|e| e.into_inner());
+    if home.is_none() {
+        let mut v = [(0.0, 0.0); 3];
+        for (i, k) in kinds.iter().enumerate() {
+            if let Some(b) = window.standardWindowButton(*k) {
+                let f = b.frame();
+                v[i] = (f.origin.x, f.origin.y);
+            }
+        }
+        *home = Some(v);
+    }
+    let Some(v) = *home else { return };
+    for (i, k) in kinds.iter().enumerate() {
+        if let Some(b) = window.standardWindowButton(*k) {
+            // The title bar's coordinates run upward, so moving down is a smaller y.
+            b.setFrameOrigin(NSPoint::new(v[i].0 + dx, v[i].1 - dy));
+        }
+    }
+}
+
 /// The app's name in the macOS menu bar, even when run as a bare binary.
 #[cfg(target_os = "macos")]
 fn set_process_name() {
@@ -1860,6 +1898,8 @@ struct App {
     /// Window buttons hidden (hover mode, sidebar away), and whether they are now.
     want_lights_hidden: bool,
     lights_hidden: bool,
+    /// Where the window buttons were moved to (points from their home).
+    lights_offset: (f64, f64),
     /// When another list was opened, for the list's fade-in.
     switched_at: Instant,
     shown_list: u64,
@@ -1984,6 +2024,7 @@ impl App {
             side_open: false,
             want_lights_hidden: false,
             lights_hidden: false,
+            lights_offset: (0.0, 0.0),
             switched_at: Instant::now(),
             shown_list: 0,
             art: ArtView::default(),
@@ -5064,6 +5105,17 @@ impl eframe::App for App {
             set_window_buttons_hidden(_frame, self.want_lights_hidden);
             self.lights_hidden = self.want_lights_hidden;
         }
+        #[cfg(target_os = "macos")]
+        {
+            // With the sidebar hidden, the window buttons sit in the top bar's row, centred on it.
+            let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            let want = if self.settings.sidebar_hover && !fullscreen && !self.show_lyrics { (LIGHTS_DX, LIGHTS_DY) } else { (0.0, 0.0) };
+            // macOS lays them out again on resize; keep them where they belong.
+            if want != self.lights_offset || want != (0.0, 0.0) {
+                offset_window_buttons(_frame, want.0, want.1);
+                self.lights_offset = want;
+            }
+        }
 
         if self.tabs[self.active].id != self.shown_list {
             self.shown_list = self.tabs[self.active].id;
@@ -5228,7 +5280,7 @@ impl eframe::App for App {
                 ui.add_space(CELL_PAD - 6.0);
                 if hover_mode && cfg!(target_os = "macos") && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
                     // The window buttons sit over the card's corner in this mode.
-                    ui.add_space(70.0);
+                    ui.add_space(78.0);
                 }
                 if side_toggle(ui, &pal, !hover_mode).on_hover_text(if hover_mode { tr("Keep the sidebar open") } else { tr("Hide the sidebar") }).clicked() {
                     settings.sidebar_hover = !settings.sidebar_hover;
