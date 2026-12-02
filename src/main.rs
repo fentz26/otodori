@@ -4080,8 +4080,8 @@ impl App {
                 _ => {}
             }
         }
-        // Now Playing handles its own keys (Esc closes it).
-        if self.show_lyrics && self.player.track.is_some() {
+        // Now Playing and the spatial room handle their own keys (Esc closes them).
+        if (self.show_lyrics && self.player.track.is_some()) || self.room_open {
             return;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::A))) {
