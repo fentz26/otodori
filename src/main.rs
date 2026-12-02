@@ -6,6 +6,7 @@ mod analyze;
 mod i18n;
 mod art;
 mod report;
+mod tags;
 mod theme;
 mod update;
 
@@ -211,7 +212,6 @@ fn channel_count(s: &str) -> f32 {
 enum Cmd {
     Open,
     NewTab,
-    CloseTab,
     NextTab,
     PrevTab,
     Tab(usize),
@@ -239,7 +239,6 @@ mod menubar {
         ("updates", Cmd::CheckUpdates),
         ("open", Cmd::Open),
         ("new-tab", Cmd::NewTab),
-        ("close-tab", Cmd::CloseTab),
         ("find", Cmd::Find),
         ("details", Cmd::ToggleDetails),
         ("next-tab", Cmd::NextTab),
@@ -279,9 +278,9 @@ mod menubar {
             true,
             &[
                 &item("open", tr("Open…"), Some((cmd, Code::KeyO))),
-                &item("new-tab", tr("New tab"), Some((cmd, Code::KeyT))),
+                &item("new-tab", tr("New playlist"), Some((cmd, Code::KeyN))),
                 &PredefinedMenuItem::separator(),
-                &item("close-tab", tr("Close tab"), Some((cmd, Code::KeyW))),
+                &PredefinedMenuItem::close_window(None),
             ],
         )
         .expect("file menu");
@@ -332,6 +331,23 @@ mod menubar {
         })));
         menu
     }
+}
+
+struct MetaEdit {
+    path: PathBuf,
+    fields: tags::Fields,
+    has_cover: bool,
+    cover: tags::Cover,
+    error: Option<String>,
+    saving: Option<mpsc::Receiver<Result<(), String>>>,
+}
+
+enum EditCmd {
+    Start,
+    Save,
+    Cancel,
+    PickCover,
+    RemoveCover,
 }
 
 #[derive(Default)]
@@ -1120,9 +1136,53 @@ struct Row {
     mtime: u64,
 }
 
+/// What a list in the sidebar is.
+#[derive(Clone, PartialEq, Debug)]
+enum Kind {
+    /// Every track in every playlist and folder.
+    Library,
+    /// Tracks the user put there.
+    Playlist,
+    /// Whatever audio is in this folder, picked up again on launch.
+    Folder(PathBuf),
+    /// Every track that passes saved filters.
+    Smart,
+}
+
+impl Kind {
+    /// Built from the other lists rather than holding tracks of its own.
+    fn is_union(&self) -> bool {
+        matches!(self, Kind::Library | Kind::Smart)
+    }
+}
+
+/// A smart list's filters, as saved.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Rules {
+    search: String,
+    bpm_lo: f32,
+    bpm_hi: f32,
+    bpm_exact: bool,
+    min_rating: u8,
+    star_only: bool,
+    tag_filter: Vec<String>,
+    key_pick: Option<u8>,
+    key_minor: bool,
+    key_sharps: bool,
+    key_compat: bool,
+}
+
+/// A track being dragged from the list onto a playlist.
+#[derive(Clone)]
+struct RowDrag(Vec<PathBuf>, String);
+
 struct Tab {
     /// Stable identity while tabs are reordered.
     id: u64,
+    kind: Kind,
+    /// For Library and smart lists: the sources' shape when the rows were last gathered.
+    union_sig: (usize, usize),
     /// When the tab was opened, for its opening animation.
     born: Instant,
     name: String,
@@ -1176,6 +1236,8 @@ impl Tab {
     fn new(name: String) -> Self {
         Self {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            kind: Kind::Playlist,
+            union_sig: (usize::MAX, 0),
             born: Instant::now(),
             name,
             color: None,
@@ -1209,15 +1271,60 @@ impl Tab {
         }
     }
 
-    fn is_default_name(&self) -> bool {
-        self.name == "Tracks" || (self.name.starts_with("Tab ") && self.name[4..].parse::<u32>().is_ok())
+    fn library() -> Self {
+        let mut t = Tab::new("All tracks".into());
+        t.kind = Kind::Library;
+        t
     }
+
+    /// The name shown in the sidebar.
+    fn label(&self) -> String {
+        if self.kind == Kind::Library { tr("All tracks").to_string() } else { self.name.clone() }
+    }
+
+    fn rules(&self) -> Rules {
+        Rules {
+            search: self.search.clone(),
+            bpm_lo: self.bpm_lo,
+            bpm_hi: self.bpm_hi,
+            bpm_exact: self.bpm_exact,
+            min_rating: self.min_rating,
+            star_only: self.star_only,
+            tag_filter: self.tag_filter.clone(),
+            key_pick: self.key_pick,
+            key_minor: self.key_minor,
+            key_sharps: self.key_sharps,
+            key_compat: self.key_compat,
+        }
+    }
+
+    fn set_rules(&mut self, r: Rules) {
+        self.search = r.search;
+        (self.bpm_lo, self.bpm_hi, self.bpm_exact) = (r.bpm_lo, r.bpm_hi, r.bpm_exact);
+        (self.min_rating, self.star_only) = (r.min_rating, r.star_only);
+        self.tag_filter = r.tag_filter;
+        (self.key_pick, self.key_minor, self.key_sharps, self.key_compat) = (r.key_pick, r.key_minor, r.key_sharps, r.key_compat);
+        self.view = None;
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+enum SavedKind {
+    Library,
+    #[default]
+    Playlist,
+    Folder(String),
+    Smart,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SessionTab {
     name: String,
     color: Option<[u8; 3]>,
+    #[serde(default)]
+    kind: SavedKind,
+    #[serde(default)]
+    rules: Option<Rules>,
     paths: Vec<String>,
     #[serde(default)]
     speed: f32,
@@ -1437,7 +1544,6 @@ enum Action {
     SetReference(Option<u64>),
     Send { uid: u64, to: Target, remove: bool },
     MatchesToTab(Vec<u64>),
-    Clear,
     Reanalyze(u64),
     ToggleStar(PathBuf),
     SetRating(PathBuf, u8),
@@ -1592,7 +1698,6 @@ struct App {
     mark: Option<egui::TextureHandle>,
     ctx: egui::Context,
     /// Tab being dragged to a new position.
-    drag_tab: Option<u64>,
     scroll_to_active: bool,
     /// The settings window has been shown (and focused) since it was opened.
     settings_shown: bool,
@@ -1614,8 +1719,12 @@ struct App {
     report_rx: Option<mpsc::Receiver<Result<(), String>>>,
     /// A short message for the status bar, e.g. after a one-click report.
     notice: Arc<Mutex<Option<(&'static str, Instant)>>>,
+    /// When the open Library or smart list last gathered its rows.
+    union_at: Instant,
     /// Cover art for the selected track.
     art: ArtView,
+    /// Editing the selected file's tags.
+    meta_edit: Option<MetaEdit>,
     focus_search: bool,
     /// Row shown in the inspector.
     selected: Option<u64>,
@@ -1675,7 +1784,7 @@ impl App {
             });
         }
         let mut app = Self {
-            tabs: vec![Tab::new("Tracks".into())],
+            tabs: vec![Tab::library()],
             active: 0,
             settings,
             applied: None,
@@ -1695,7 +1804,6 @@ impl App {
             icon: None,
             mark: None,
             ctx: ctx.clone(),
-            drag_tab: None,
             scroll_to_active: false,
             settings_shown: false,
             data_gen: 0,
@@ -1711,7 +1819,9 @@ impl App {
             report: None,
             report_rx: None,
             notice: Arc::new(Mutex::new(None)),
+            union_at: Instant::now(),
             art: ArtView::default(),
+            meta_edit: None,
             focus_search: false,
             selected: None,
             inspector_open: false,
@@ -1774,6 +1884,7 @@ impl App {
                         let n = self.tabs.len();
                         boot.log.push(format!("{} — {n}", tr("Restoring tabs")));
                     }
+                    self.ensure_library();
                     if self.settings.auto_check_updates {
                         self.settings.last_update_check = now_secs();
                         self.check_updates();
@@ -1966,25 +2077,24 @@ impl App {
     fn handle_drop(&mut self, paths: Vec<PathBuf>) {
         let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
         if !files.is_empty() {
-            self.add_to(self.active, &files);
+            // Into the open playlist; otherwise into "Added files", which every view of everything shows.
+            let dest = if self.tabs[self.active].kind == Kind::Playlist { self.active } else { self.loose_list() };
+            self.add_to(dest, &files);
         }
         for dir in dirs {
+            // A folder becomes a folder list (or refreshes the one it already is).
+            if let Some(i) = self.tabs.iter().position(|t| t.kind == Kind::Folder(dir.clone())) {
+                self.add_to(i, &[dir]);
+                self.active = i;
+                continue;
+            }
             let name = analyze::clean_text(
                 &dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned()),
             );
-            let tab = if self.tabs[self.active].rows.is_empty() {
-                let t = &mut self.tabs[self.active];
-                if t.is_default_name() {
-                    t.name = name;
-                }
-                self.active
-            } else if let Some(i) = self.tabs.iter().position(|t| t.name == name) {
-                i
-            } else {
-                self.new_tab(name)
-            };
-            self.add_to(tab, &[dir]);
-            self.active = tab;
+            let i = self.new_tab(name);
+            self.tabs[i].kind = Kind::Folder(dir.clone());
+            self.add_to(i, &[dir]);
+            self.active = i;
         }
     }
 
@@ -1994,14 +2104,79 @@ impl App {
     }
 
     fn next_tab_name(&self) -> String {
-        (self.tabs.len() + 1..).map(|n| format!("Tab {n}")).find(|n| !self.tabs.iter().any(|t| &t.name == n)).unwrap()
+        let base = tr("New playlist");
+        (1..)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") })
+            .find(|n| !self.tabs.iter().any(|t| &t.name == n))
+            .unwrap_or_default()
+    }
+
+    /// All tracks is always there, at the top.
+    fn ensure_library(&mut self) {
+        if !self.tabs.iter().any(|t| t.kind == Kind::Library) {
+            self.tabs.insert(0, Tab::library());
+            self.active += 1;
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+    }
+
+    /// The playlist that takes files dropped while a view of everything is open.
+    fn loose_list(&mut self) -> usize {
+        let name = tr("Added files");
+        if let Some(i) = self.tabs.iter().position(|t| t.kind == Kind::Playlist && t.name == name) {
+            return i;
+        }
+        self.new_tab(name.to_string())
+    }
+
+    /// Gathers the rows of the open Library or smart list from the playlists and folders.
+    fn refresh_union(&mut self) {
+        let active = self.active;
+        if !self.tabs[active].kind.is_union() {
+            return;
+        }
+        let sources = || self.tabs.iter().filter(|t| !t.kind.is_union());
+        let sig = (sources().map(|t| t.rows.len()).sum::<usize>(), sources().count());
+        if self.tabs[active].union_sig == sig {
+            return;
+        }
+        // While folders are still being scanned, gather at most a few times a second.
+        let scanning = self.tabs.iter().any(|t| t.scanning > 0);
+        if scanning && self.union_at.elapsed() < Duration::from_millis(400) {
+            self.ctx.request_repaint_after(Duration::from_millis(400));
+            return;
+        }
+        self.union_at = Instant::now();
+        let old: HashMap<PathBuf, u64> = self.tabs[active].rows.iter().map(|r| (r.path.clone(), r.uid)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut rows: Vec<Row> = Vec::new();
+        for t in self.tabs.iter().filter(|t| !t.kind.is_union()) {
+            for r in &t.rows {
+                if seen.insert(r.path.clone()) {
+                    rows.push(r.clone());
+                }
+            }
+        }
+        for r in &mut rows {
+            r.uid = match old.get(&r.path) {
+                Some(u) => *u,
+                None => self.id(),
+            };
+        }
+        let t = &mut self.tabs[active];
+        t.rows = rows;
+        t.paths = seen;
+        t.union_sig = sig;
+        t.view = None;
+        self.data_gen += 1;
     }
 
     fn close_tab(&mut self, i: usize) {
-        self.tabs.remove(i);
-        if self.tabs.is_empty() {
-            self.tabs.push(Tab::new("Tracks".into()));
+        if self.tabs[i].kind == Kind::Library {
+            return;
         }
+        self.tabs.remove(i);
+        self.ensure_library();
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -2015,7 +2190,15 @@ impl App {
                 .map(|t| SessionTab {
                     name: t.name.clone(),
                     color: t.color,
-                    paths: t.rows.iter().map(|r| path_key(&r.path)).collect(),
+                    kind: match &t.kind {
+                        Kind::Library => SavedKind::Library,
+                        Kind::Playlist => SavedKind::Playlist,
+                        Kind::Folder(p) => SavedKind::Folder(path_key(p)),
+                        Kind::Smart => SavedKind::Smart,
+                    },
+                    rules: (t.kind == Kind::Smart).then(|| t.rules()),
+                    // Only playlists need their tracks listed; the rest are found again.
+                    paths: if t.kind == Kind::Playlist { t.rows.iter().map(|r| path_key(&r.path)).collect() } else { Vec::new() },
                     speed: t.speed,
                     key_lock: t.key_lock,
                 })
@@ -2036,8 +2219,23 @@ impl App {
             self.tabs[i].born = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
             let t = &mut self.tabs[i];
             (t.color, t.speed, t.key_lock) = (st.color, st.speed, st.key_lock);
-            let paths: Vec<PathBuf> = st.paths.iter().map(PathBuf::from).collect();
-            self.add_to(i, &paths);
+            match st.kind {
+                SavedKind::Library => t.kind = Kind::Library,
+                SavedKind::Smart => {
+                    t.kind = Kind::Smart;
+                    t.set_rules(st.rules.unwrap_or_default());
+                }
+                SavedKind::Folder(root) => {
+                    // Scanned again, so new files show up and deleted ones are gone.
+                    let root = PathBuf::from(root);
+                    t.kind = Kind::Folder(root.clone());
+                    self.add_to(i, &[root]);
+                }
+                SavedKind::Playlist => {
+                    let paths: Vec<PathBuf> = st.paths.iter().map(PathBuf::from).collect();
+                    self.add_to(i, &paths);
+                }
+            }
         }
         self.active = s.active.min(self.tabs.len() - 1);
     }
@@ -2070,11 +2268,25 @@ impl App {
     fn apply_inner(&mut self, action: Action) {
         let active = self.active;
         match action {
-            Action::Remove(uid) => self.tabs[active].rows.retain(|r| r.uid != uid),
-            Action::RemoveErrors => self.tabs[active].rows.retain(|r| !matches!(r.state, State::Failed(_))),
-            Action::Clear => {
-                self.tabs[active].rows.clear();
-                self.tabs[active].reference = None;
+            Action::Remove(uid) => {
+                let Some(path) = self.tabs[active].rows.iter().find(|r| r.uid == uid).map(|r| r.path.clone()) else { return };
+                // From a view of everything, a track leaves every list.
+                let everywhere = self.tabs[active].kind.is_union();
+                for (i, t) in self.tabs.iter_mut().enumerate() {
+                    if i == active || everywhere {
+                        t.rows.retain(|r| r.path != path);
+                        t.paths.remove(&path);
+                    }
+                }
+            }
+            Action::RemoveErrors => {
+                let everywhere = self.tabs[active].kind.is_union();
+                for (i, t) in self.tabs.iter_mut().enumerate() {
+                    if i == active || everywhere {
+                        t.rows.retain(|r| !matches!(r.state, State::Failed(_)));
+                        t.paths = t.rows.iter().map(|r| r.path.clone()).collect();
+                    }
+                }
             }
             Action::ScaleBpm(uid, k) => {
                 if let Some(r) = self.tabs[active].rows.iter_mut().find(|r| r.uid == uid) {
@@ -2115,11 +2327,15 @@ impl App {
                         self.new_tab(n)
                     }
                 };
-                if !self.tabs[dest].rows.iter().any(|r| r.path == row.path) {
+                if self.tabs[dest].paths.insert(row.path.clone()) {
                     self.tabs[dest].rows.push(row);
                 }
                 if remove {
-                    self.tabs[active].rows.retain(|r| r.uid != uid);
+                    let t = &mut self.tabs[active];
+                    if let Some(p) = t.rows.iter().find(|r| r.uid == uid).map(|r| r.path.clone()) {
+                        t.paths.remove(&p);
+                    }
+                    t.rows.retain(|r| r.uid != uid);
                 }
             }
             Action::MatchesToTab(uids) => {
@@ -2167,250 +2383,7 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let restart_now = false;
-        let mut clear_tab: Option<usize> = None;
-        let mut close = None;
-        let mut close_others = None;
-        let mut select = None;
-        let mut new_tab = false;
-        let mut rects: Vec<egui::Rect> = Vec::with_capacity(self.tabs.len());
-        let visuals = ui.visuals().clone();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
-                    self.show_settings = true;
-                    self.settings_shown = false;
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("tab-strip")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for i in 0..self.tabs.len() {
-                                    let (rect, resp) = self.tab_widget(ui, i, &visuals);
-                                    rects.push(rect);
-                                    let Some(resp) = resp else { continue };
-                                    if resp.clicked() {
-                                        let over_slot = resp.interact_pointer_pos().is_some_and(|p| p.x > rect.right() - 26.0);
-                                        if over_slot { close = Some(i) } else { select = Some(i) }
-                                    }
-                                    if resp.middle_clicked() {
-                                        close = Some(i);
-                                    }
-                                    if resp.double_clicked() {
-                                        let name = self.tabs[i].name.clone();
-                                        self.tabs[i].rename = Some((name, false));
-                                    }
-                                    if resp.drag_started() {
-                                        self.drag_tab = Some(self.tabs[i].id);
-                                    }
-                                    if self.active == i && self.scroll_to_active {
-                                        resp.scroll_to_me(None);
-                                        self.scroll_to_active = false;
-                                    }
-                                    resp.context_menu(|ui| {
-                                        if ui.button(tr("Rename")).clicked() {
-                                            let name = self.tabs[i].name.clone();
-                                            self.tabs[i].rename = Some((name, false));
-                                            ui.close();
-                                        }
-                                        ui.menu_button(tr("Color"), |ui| self.color_menu(ui, i));
-                                        if !self.tabs[i].rows.is_empty() && ui.button(tr("Clear tab")).clicked() {
-                                            clear_tab = Some(i);
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if self.tabs.len() > 1 && ui.button(tr("Close other tabs")).clicked() {
-                                            close_others = Some(i);
-                                            ui.close();
-                                        }
-                                        if ui.button(tr("Close tab")).clicked() {
-                                            close = Some(i);
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                                let plus = egui::Button::new(RichText::new("+").size(18.0)).frame(false);
-                                if ui.add(plus).on_hover_text(tr("New tab")).clicked() {
-                                    new_tab = true;
-                                }
-                            });
-                        });
-                });
-            });
-        });
 
-        // ---- drag a tab sideways to reorder
-        if let Some(drag_id) = self.drag_tab {
-            let from = self.tabs.iter().position(|t| t.id == drag_id);
-            let pointer = ui.input(|i| i.pointer.latest_pos());
-            let target = pointer.map(|p| rects.iter().filter(|r| r.center().x < p.x).count());
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let (Some(from), Some(to)) = (from, target) {
-                if let Some(x) = rects.get(to).map(|r| r.left() - 2.0).or_else(|| rects.last().map(|r| r.right() + 2.0)) {
-                    if to != from && to != from + 1 {
-                        let y = rects.first().map_or(egui::Rangef::new(0.0, 0.0), |r| r.y_range());
-                        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tab-drop"))).vline(x, y, egui::Stroke::new(2.0, theme::accent(&theme::pal(ui.visuals().dark_mode))));
-                    }
-                }
-            }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                if let (Some(from), Some(to)) = (from, target) {
-                    let active_id = self.tabs[self.active].id;
-                    let tab = self.tabs.remove(from);
-                    let to = if to > from { to - 1 } else { to };
-                    self.tabs.insert(to.min(self.tabs.len()), tab);
-                    self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
-                }
-                self.drag_tab = None;
-            }
-        }
-
-        if let Some(i) = select {
-            self.active = i;
-        }
-        if new_tab {
-            let n = self.next_tab_name();
-            self.active = self.new_tab(n);
-            self.scroll_to_active = true;
-        }
-        if let Some(i) = clear_tab {
-            self.active = i;
-            self.apply(Action::Clear);
-        }
-        if let Some(keep) = close_others {
-            let id = self.tabs[keep].id;
-            self.tabs.retain(|t| t.id == id);
-            self.active = 0;
-        }
-        if let Some(i) = close {
-            self.close_tab(i);
-        }
-        if restart_now {
-            let ctx = ui.ctx().clone();
-            self.restart(&ctx);
-        }
-    }
-
-    /// Draws one tab. Returns its rect and, unless it is being renamed, its response.
-    /// The track count and the close button share one slot: hover swaps the count for ×.
-    fn tab_widget(&mut self, ui: &mut egui::Ui, i: usize, visuals: &egui::Visuals) -> (egui::Rect, Option<egui::Response>) {
-        // Renaming in place: Enter keeps the new name, Esc goes back to the old one.
-        let tab_id = self.tabs[i].id;
-        if let Some((buf, focused)) = &mut self.tabs[i].rename {
-            let id = ui.scope_id().with(("tab-rename", tab_id));
-            // Same place, size and type as the tab, so nothing jumps.
-            let pal = theme::pal(visuals.dark_mode);
-            let w = ui.painter().layout_no_wrap(buf.clone(), egui::FontId::proportional(13.5), pal.text).size().x.clamp(60.0, 220.0) + 34.0;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 27.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, pal.doc);
-            let field = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, rect.top()), egui::pos2(rect.right() - 8.0, rect.bottom()));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            let r = child.add_sized(
-                field.size(),
-                egui::TextEdit::singleline(buf)
-                    .id(id)
-                    .frame(egui::Frame::NONE)
-                    .font(egui::FontId::proportional(13.5))
-                    .margin(egui::Margin::symmetric(2, 0))
-                    .align(egui::Align2::LEFT_CENTER),
-            );
-            if !*focused {
-                r.request_focus();
-                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()));
-                state.cursor.set_char_range(Some(all));
-                state.store(ui.ctx(), id);
-                *focused = true;
-            }
-            let (enter, esc) = ui.input(|inp| (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape)));
-            if esc {
-                self.tabs[i].rename = None;
-            } else if enter || r.lost_focus() {
-                let new = buf.trim().to_string();
-                if !new.is_empty() {
-                    self.tabs[i].name = new;
-                }
-                self.tabs[i].rename = None;
-            }
-            return (rect, None);
-        }
-
-        let tab = &self.tabs[i];
-        let is_active = self.active == i;
-        let dragging = self.drag_tab == Some(tab.id);
-        let pal = theme::pal(visuals.dark_mode);
-        let dot = tab.color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-        let fill = if is_active { pal.doc } else { Color32::TRANSPARENT };
-        let text_color = if is_active { pal.text } else { pal.muted };
-
-        // Long names are cut with "…"; the full name is in the tooltip.
-        let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), egui::FontId::proportional(14.0), text_color);
-        job.wrap = egui::text::TextWrapping { max_width: 170.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let name_g = ui.painter().layout_job(job);
-        let count_g = ui.painter().layout_no_wrap(compact_count(tab.rows.len()), egui::FontId::proportional(11.5), text_color.gamma_multiply(0.65));
-        let slot_w = count_g.size().x.max(14.0);
-        let dot_w = if dot.is_some() { 14.0 } else { 0.0 };
-        // 27 px tall from 3 px down: centred on the traffic lights (16 px from the window's top).
-        let (pad, gap, h) = (14.0, 8.0, 27.0);
-        // New tabs grow in over 180 ms.
-        let t = (tab.born.elapsed().as_secs_f32() / 0.18).min(1.0);
-        let grow = 1.0 - (1.0 - t).powi(3);
-        if t < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        let width = (pad + dot_w + name_g.size().x + gap + slot_w + 8.0) * grow;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click_and_drag());
-        let hovered = (resp.hovered() || resp.context_menu_opened()) && self.drag_tab.is_none();
-        let fill = if hovered && !is_active { pal.hover } else { fill };
-        let fill = if dragging { pal.selected } else { fill };
-        let painter = ui.painter_at(rect.expand(1.0));
-        let text_color = text_color.gamma_multiply(grow);
-        // Rounded on top only, so the active tab runs straight into the list below.
-        painter.rect_filled(rect, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, fill);
-        let cy = rect.center().y;
-        if let Some(c) = dot {
-            painter.circle_filled(egui::pos2(rect.left() + pad + 4.0, cy), 4.0, c);
-        }
-        painter.galley(egui::pos2(rect.left() + pad + dot_w, cy - name_g.size().y / 2.0), name_g, text_color);
-        let slot = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - slot_w / 2.0, cy), egui::vec2(slot_w.max(18.0), 18.0));
-        if hovered {
-            let over = ui.input(|inp| inp.pointer.hover_pos()).is_some_and(|p| p.x > rect.right() - 26.0);
-            if over {
-                painter.circle_filled(slot.center(), 8.0, pal.selected);
-            }
-            painter.text(slot.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(14.0), if over { pal.text } else { pal.muted });
-        } else {
-            painter.galley(egui::pos2(slot.center().x - count_g.size().x / 2.0, cy - count_g.size().y / 2.0), count_g, text_color);
-        }
-
-        let resp = if self.drag_tab.is_none() {
-            let (n, bytes, pending) = tab.rows.iter().fold((0usize, 0u64, 0usize), |(n, b, p), r| {
-                (n + 1, b + r.size, p + matches!(r.state, State::Pending) as usize)
-            });
-            let name = tab.name.clone();
-            resp.on_hover_ui(move |ui| {
-                ui.strong(&name);
-                let mut detail = format!(
-                    "{} · {}",
-                    trf("{n} tracks", &[("n", &group_thousands(n))]),
-                    fmt_size(bytes)
-                );
-                if pending > 0 {
-                    detail.push_str(" · ");
-                    detail.push_str(&trf("{n} analyzing", &[("n", &pending.to_string())]));
-                }
-                ui.weak(detail);
-            })
-        } else {
-            resp
-        };
-        (rect, Some(resp))
-    }
 
     fn color_menu(&mut self, ui: &mut egui::Ui, i: usize) {
         const SWATCHES: [[u8; 3]; 10] = [
@@ -2445,6 +2418,207 @@ impl App {
     }
 
     /// Settings open in a window of their own that can be moved and resized.
+    /// The sidebar: everything, folders, playlists and smart lists. It replaces tabs.
+    fn sidebar(&mut self, ui: &mut egui::Ui, pal: &theme::Pal) {
+        let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+        // Room for the window buttons on macOS, which sit at the sidebar's top.
+        let top = if cfg!(target_os = "macos") && !fullscreen { 46.0 } else { 12.0 };
+        let mut select: Option<usize> = None;
+        let mut delete: Option<usize> = None;
+        let mut rescan: Option<usize> = None;
+        let mut export: Option<usize> = None;
+        let mut dropped: Option<(usize, Vec<PathBuf>)> = None;
+        let (mut new_playlist, mut new_smart, mut add_folder, mut open_settings) = (false, false, false, false);
+        let active = self.active;
+        egui::Panel::left("sidebar")
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(214.0)
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
+            .show(ui, |ui| {
+                // The top band is title bar.
+                let band = egui::Rect::from_min_size(ui.max_rect().min - egui::vec2(10.0, 0.0), egui::vec2(214.0, top));
+                let strip = ui.interact(band, egui::Id::unique("sidebar-drag"), egui::Sense::click_and_drag());
+                if strip.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if strip.double_clicked() {
+                    let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                }
+                ui.add_space(top);
+                let list_h = ui.available_height() - 34.0;
+                egui::ScrollArea::vertical().id_salt("sidebar-lists").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let groups: [(Option<&str>, fn(&Kind) -> bool, &str); 4] = [
+                        (None, |k| *k == Kind::Library, ""),
+                        (Some("Folders"), |k| matches!(k, Kind::Folder(_)), "Add a folder"),
+                        (Some("Playlists"), |k| *k == Kind::Playlist, "New playlist"),
+                        (Some("Smart lists"), |k| *k == Kind::Smart, "New smart list from the current filters"),
+                    ];
+                    for (gi, (title, belongs, plus_tip)) in groups.into_iter().enumerate() {
+                        if let Some(title) = title {
+                            if side_section(ui, pal, tr(title), tr(plus_tip)) {
+                                match gi {
+                                    1 => add_folder = true,
+                                    2 => new_playlist = true,
+                                    _ => new_smart = true,
+                                }
+                            }
+                        }
+                        let members: Vec<usize> = (0..self.tabs.len()).filter(|i| belongs(&self.tabs[*i].kind)).collect();
+                        if members.is_empty() && gi > 0 {
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(tr(match gi {
+                                    1 => "Drop a folder here",
+                                    2 => "Drag tracks here",
+                                    _ => "Saved filters",
+                                })).size(12.0).color(pal.faint));
+                            });
+                            ui.add_space(4.0);
+                        }
+                        for i in members {
+                            let tab = &mut self.tabs[i];
+                            let takes_drops = tab.kind == Kind::Playlist;
+                            let resp = side_item(ui, pal, tab, i == active, takes_drops);
+                            if resp.clicked() {
+                                select = Some(i);
+                            }
+                            if takes_drops {
+                                if let Some(p) = resp.dnd_release_payload::<RowDrag>() {
+                                    dropped = Some((i, p.0.clone()));
+                                }
+                            }
+                            if resp.double_clicked() && tab.kind != Kind::Library {
+                                tab.rename = Some((tab.name.clone(), false));
+                            }
+                            let kind = tab.kind.clone();
+                            resp.context_menu(|ui| {
+                                if kind != Kind::Library && ui.button(tr("Rename")).clicked() {
+                                    self.tabs[i].rename = Some((self.tabs[i].name.clone(), false));
+                                    ui.close();
+                                }
+                                if kind != Kind::Library {
+                                    ui.menu_button(tr("Colour"), |ui| self.color_menu(ui, i));
+                                }
+                                match &kind {
+                                    Kind::Playlist => {
+                                        if ui.button(tr("Export as playlist file…")).clicked() {
+                                            export = Some(i);
+                                            ui.close();
+                                        }
+                                    }
+                                    Kind::Folder(root) => {
+                                        if ui.button(tr("Rescan")).clicked() {
+                                            rescan = Some(i);
+                                            ui.close();
+                                        }
+                                        if ui.button(tr(REVEAL_LABEL)).clicked() {
+                                            open_path(root);
+                                            ui.close();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if kind != Kind::Library {
+                                    ui.separator();
+                                    let label = match kind {
+                                        Kind::Folder(_) => tr("Remove folder from Otodori"),
+                                        Kind::Smart => tr("Delete smart list"),
+                                        _ => tr("Delete playlist"),
+                                    };
+                                    if ui.button(label).clicked() {
+                                        delete = Some(i);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+                // Bottom row: settings.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                    if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
+                        open_settings = true;
+                    }
+                });
+            });
+
+        if let Some(i) = select {
+            if self.active != i {
+                self.active = i;
+                self.selected = None;
+            }
+        }
+        if let Some((i, paths)) = dropped {
+            self.add_to(i, &paths);
+            *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some((tr("Added to playlist"), Instant::now()));
+        }
+        if new_playlist {
+            let ctx = self.ctx.clone();
+            self.command(Cmd::NewTab, &ctx);
+        }
+        if new_smart {
+            // Starts from whatever filters are on now; change them any time while it's open.
+            let rules = self.tabs[self.active].rules();
+            let base = tr("New smart list");
+            let name = (1..)
+                .map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") })
+                .find(|n| !self.tabs.iter().any(|t| &t.name == n))
+                .unwrap_or_default();
+            let i = self.new_tab(name.clone());
+            self.tabs[i].kind = Kind::Smart;
+            self.tabs[i].set_rules(rules);
+            self.tabs[i].rename = Some((name, false));
+            self.active = i;
+            self.selected = None;
+        }
+        if add_folder {
+            if let Some(dirs) = rfd::FileDialog::new().set_title(tr("Add a folder")).pick_folders() {
+                self.handle_drop(dirs);
+            }
+        }
+        if let Some(i) = rescan {
+            if let Kind::Folder(root) = self.tabs[i].kind.clone() {
+                let t = &mut self.tabs[i];
+                t.rows.retain(|r| r.path.exists());
+                t.paths = t.rows.iter().map(|r| r.path.clone()).collect();
+                self.add_to(i, &[root]);
+            }
+        }
+        if let Some(i) = export {
+            self.export_playlist(i);
+        }
+        if let Some(i) = delete {
+            self.close_tab(i);
+            self.selected = None;
+        }
+        if open_settings {
+            self.show_settings = true;
+            self.settings_shown = false;
+        }
+    }
+
+    /// Saves a playlist as an .m3u8 file other apps (and DJ software) can open.
+    fn export_playlist(&self, i: usize) {
+        let t = &self.tabs[i];
+        let Some(dest) = rfd::FileDialog::new().set_title(tr("Export as playlist file…")).set_file_name(format!("{}.m3u8", t.name)).add_filter("M3U", &["m3u8", "m3u"]).save_file() else {
+            return;
+        };
+        let mut out = String::from("#EXTM3U\n");
+        for r in &t.rows {
+            let (secs, label) = match &r.state {
+                State::Done(a) if !a.artist.is_empty() => (a.duration.round() as i64, format!("{} - {}", a.artist, a.title)),
+                State::Done(a) => (a.duration.round() as i64, a.title.clone()),
+                _ => (-1, r.name.clone()),
+            };
+            out.push_str(&format!("#EXTINF:{secs},{label}\n{}\n", r.path.display()));
+        }
+        let ok = std::fs::write(&dest, out).is_ok();
+        *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some((if ok { tr("Playlist exported") } else { tr("Couldn't save the playlist file") }, Instant::now()));
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -2809,8 +2983,7 @@ impl App {
                 }
             };
             take(Modifiers::COMMAND, Key::O, Cmd::Open);
-            take(Modifiers::COMMAND, Key::T, Cmd::NewTab);
-            take(Modifiers::COMMAND, Key::W, Cmd::CloseTab);
+            take(Modifiers::COMMAND, Key::N, Cmd::NewTab);
             take(Modifiers::COMMAND, Key::F, Cmd::Find);
             take(Modifiers::COMMAND, Key::I, Cmd::ToggleDetails);
             take(Modifiers::COMMAND, Key::Comma, Cmd::Settings);
@@ -2877,7 +3050,7 @@ impl App {
         }
     }
 
-    fn command(&mut self, c: Cmd, ctx: &egui::Context) {
+    fn command(&mut self, c: Cmd, _ctx: &egui::Context) {
         match c {
             Cmd::Open => {
                 let dialog = rfd::FileDialog::new().set_title(tr("Open…")).add_filter(tr("Audio"), &EXTS);
@@ -2891,15 +3064,9 @@ impl App {
             }
             Cmd::NewTab => {
                 let n = self.next_tab_name();
-                self.active = self.new_tab(n);
-                self.scroll_to_active = true;
-            }
-            Cmd::CloseTab => {
-                if self.show_settings && ctx.input(|i| i.viewport().focused) != Some(true) {
-                    return;
-                }
-                let i = self.active;
-                self.close_tab(i);
+                let i = self.new_tab(n.clone());
+                self.tabs[i].rename = Some((n, false));
+                self.active = i;
             }
             Cmd::NextTab => {
                 self.active = (self.active + 1) % self.tabs.len();
@@ -3267,8 +3434,14 @@ impl App {
         const SECTION: f32 = 20.0;
         const LABEL_W: f32 = 92.0;
         let selected_path = self.selected.and_then(|uid| self.tabs[self.active].rows.iter().find(|r| r.uid == uid)).map(|r| r.path.clone());
-        self.update_art(&ui.ctx().clone(), selected_path);
+        self.update_art(&ui.ctx().clone(), selected_path.clone());
         let cover = self.art.texture.clone();
+        // An edit belongs to one file; picking another track ends it (unless it's being saved).
+        if self.meta_edit.as_ref().is_some_and(|e| Some(&e.path) != selected_path.as_ref() && e.saving.is_none()) {
+            self.meta_edit = None;
+        }
+        let mut edit = self.meta_edit.take();
+        let mut edit_cmd: Option<EditCmd> = None;
         let tab = &self.tabs[self.active];
         let Some(row) = self.selected.and_then(|uid| tab.rows.iter().find(|r| r.uid == uid)).cloned() else { return };
         let user = self.library.get(&row.path);
@@ -3280,6 +3453,7 @@ impl App {
             .resizable(true)
             .default_size(320.0)
             .size_range(280.0..=520.0)
+            .max_size(520.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -3305,6 +3479,14 @@ impl App {
                         let w = ui.available_width();
                         ui.add(egui::Image::new((tex.id(), egui::vec2(w, w))).corner_radius(10.0));
                         ui.add_space(16.0);
+                    }
+                    if let Some(ed) = edit.as_mut().filter(|e| e.path == row.path) {
+                        let detected = a.map(|a| {
+                            let e = eff(&row, a, 0.0, false, settings);
+                            (format!("{:.1}", e.bpm).trim_end_matches(".0").to_string(), settings.key_name(e.tonic, e.minor).to_string())
+                        });
+                        meta_form(ui, pal, ed, detected, &mut edit_cmd);
+                        return;
                     }
                     // Title and artist
                     let title = a.map_or(row.name.as_str(), |a| a.title.as_str());
@@ -3443,14 +3625,89 @@ impl App {
                     });
 
                     ui.add_space(SECTION);
-                    if a.is_some() {
-                        let w = ui.available_width();
-                        if ui.add_sized([w, 28.0], egui::Button::new(tr("Find compatible tracks"))).clicked() {
-                            *action = Some(Action::SetReference(Some(row.uid)));
-                        }
+                    let w = ui.available_width();
+                    if a.is_some() && ui.add_sized([w, 28.0], egui::Button::new(tr("Find compatible tracks"))).clicked() {
+                        *action = Some(Action::SetReference(Some(row.uid)));
+                    }
+                    ui.add_space(6.0);
+                    if ui.add_sized([w, 28.0], egui::Button::new(tr("Edit info"))).clicked() {
+                        edit_cmd = Some(EditCmd::Start);
                     }
                 });
             });
+        self.meta_edit = edit;
+        if let Some(c) = edit_cmd {
+            self.edit_command(c, row.path.clone());
+        }
+    }
+
+    fn edit_command(&mut self, c: EditCmd, path: PathBuf) {
+        match c {
+            EditCmd::Start => match tags::read(&path) {
+                Ok((fields, has_cover)) => {
+                    self.meta_edit = Some(MetaEdit { path, fields, has_cover, cover: tags::Cover::Keep, error: None, saving: None });
+                }
+                Err(_) => {
+                    *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some((tr("This file's format can't be edited"), Instant::now()));
+                }
+            },
+            EditCmd::Cancel => self.meta_edit = None,
+            EditCmd::PickCover => {
+                let picked = rfd::FileDialog::new().set_title(tr("Choose a cover")).add_filter(tr("Image"), &["jpg", "jpeg", "png"]).pick_file();
+                if let (Some(img), Some(ed)) = (picked, self.meta_edit.as_mut()) {
+                    ed.cover = tags::Cover::Set(img);
+                }
+            }
+            EditCmd::RemoveCover => {
+                if let Some(ed) = self.meta_edit.as_mut() {
+                    ed.cover = tags::Cover::Remove;
+                }
+            }
+            EditCmd::Save => {
+                let Some(ed) = self.meta_edit.as_mut() else { return };
+                let (p, f, cover) = (ed.path.clone(), ed.fields.clone(), ed.cover.clone());
+                let (tx, rx) = mpsc::channel();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(tags::write(&p, &f, &cover));
+                    ctx.request_repaint();
+                });
+                ed.saving = Some(rx);
+                ed.error = None;
+            }
+        }
+    }
+
+    /// A save that finished: refresh what Otodori shows from the file, or show why it failed.
+    fn poll_meta_save(&mut self) {
+        let Some(ed) = self.meta_edit.as_mut() else { return };
+        let Some(rx) = &ed.saving else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        ed.saving = None;
+        match result {
+            Err(e) => ed.error = Some(e),
+            Ok(()) => {
+                let path = ed.path.clone();
+                self.meta_edit = None;
+                // Re-read the tags into every row of this file (the analysis itself is unchanged).
+                let job = self.id();
+                let mut prev: Option<Analysis> = None;
+                for row in self.tabs.iter_mut().flat_map(|t| t.rows.iter_mut()).filter(|r| r.path == path) {
+                    row.job = job;
+                    if let (State::Done(a), None) = (&row.state, &prev) {
+                        prev = Some(a.clone());
+                    }
+                    if let Some((size, mtime)) = file_sig(&row.path) {
+                        (row.size, row.mtime) = (size, mtime / 1_000_000_000);
+                    }
+                }
+                if let Some(a) = prev {
+                    let _ = self.jobs.send((job, path, JobKind::Tags(Box::new(a))));
+                }
+                self.art = ArtView::default();
+                *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some((tr("Saved to the file"), Instant::now()));
+            }
+        }
     }
 
     fn tag_editor(&mut self, ctx: &egui::Context) {
@@ -3673,30 +3930,25 @@ impl eframe::App for App {
 
         let mut action: Option<Action> = None;
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let lights = if cfg!(target_os = "macos") && !fullscreen { 78 } else { 8 };
-        egui::Panel::top("tab-strip")
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: lights, right: 10, top: 3, bottom: 0 }))
-            .exact_size(30.0)
-            .show(ui, |ui| {
-                // Empty strip = title bar: drag moves the window, double-click zooms it.
-                let strip = ui.interact(ui.max_rect().expand2(egui::vec2(lights as f32, 3.0)), egui::Id::unique("strip-drag"), egui::Sense::click_and_drag());
-                if strip.drag_started() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if strip.double_clicked() {
-                    let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-                }
-                self.tab_bar(ui)
-            });
+        self.refresh_union();
+        self.poll_meta_save();
+        self.sidebar(ui, &pal);
         self.status_bar(ui, &pal);
         if self.inspector_open && self.selected.is_some() {
             self.inspector(ui, &pal, &mut action);
         } else if self.art.path.is_some() {
             // Panel closed: drop the cover and stop any motion artwork.
             self.art = ArtView::default();
+        }
+        // While a track is dragged, a small label follows the pointer.
+        if let (Some(p), Some(pos)) = (egui::DragAndDrop::payload::<RowDrag>(&ctx), ctx.pointer_interact_pos()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("row-drag")));
+            let g = painter.layout_no_wrap(p.1.clone(), egui::FontId::proportional(12.5), pal.text);
+            let r = egui::Rect::from_min_size(pos + egui::vec2(14.0, 6.0), g.size() + egui::vec2(20.0, 10.0));
+            painter.rect_filled(r, 6.0, pal.raised);
+            painter.rect_stroke(r, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+            painter.galley(r.min + egui::vec2(10.0, 5.0), g, pal.text);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let mut new_selection: Option<u64> = None;
         let mut open_inspector = false;
@@ -3705,12 +3957,24 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 0 }))
             .show(ui, |ui| {
+            // The strip above the list is the title bar: drag moves the window, double-click zooms.
+            let band = egui::Rect::from_min_max(ui.max_rect().min - egui::vec2(12.0, 10.0), egui::pos2(ui.max_rect().right() + 12.0, ui.max_rect().top() + 34.0));
+            let strip = ui.interact(band, egui::Id::unique("toolbar-drag"), egui::Sense::click_and_drag());
+            if strip.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if strip.double_clicked() {
+                let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+            }
             let active = self.active;
+            let active_kind = self.tabs[active].kind.clone();
+            // Playlists a track can be added to.
             let tab_names: Vec<(usize, String)> = self
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != active)
+                .filter(|(i, t)| *i != active && t.kind == Kind::Playlist)
                 .map(|(i, t)| (i, t.name.clone()))
                 .collect();
             let data_gen = self.data_gen;
@@ -3777,7 +4041,10 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // Line the search box up with the table's text, not the row edge.
                 ui.add_space(CELL_PAD - 6.0);
-                search_field(ui, &pal, &mut tab.search, focus_search);
+                // The search box gives up width before the filters start to crowd.
+                let filtering = tab.bpm_lo > 0.0 || tab.bpm_hi > 0.0 || tab.key_pick.is_some() || tab.star_only || tab.min_rating > 0 || !tab.tag_filter.is_empty() || tab.speed != 0.0 || !tab.search.is_empty();
+                let search_w = (ui.available_width() - if filtering { 700.0 } else { 560.0 }).clamp(120.0, 260.0);
+                search_field(ui, &pal, &mut tab.search, focus_search, search_w);
                 ui.add_space(6.0);
                 let mut any_active = false;
 
@@ -4237,7 +4504,7 @@ impl eframe::App for App {
                 .id_salt(("tracks", salt))
                 .striped(false)
                 .resizable(true)
-                .sense(egui::Sense::click())
+                .sense(egui::Sense::click_and_drag())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
             for (i, c) in cols.iter().enumerate() {
                 table = table.column(if i + 1 == cols.len() {
@@ -4295,13 +4562,21 @@ impl eframe::App for App {
                         if resp.clicked() || clickable.iter().any(|r| r.clicked()) {
                             new_selection = Some(row.uid);
                         }
+                        if resp.drag_started() {
+                            // Drag a track onto a playlist in the sidebar.
+                            let title = match &row.state {
+                                State::Done(a) => a.title.clone(),
+                                _ => row.name.clone(),
+                            };
+                            egui::DragAndDrop::set_payload(&resp.ctx, RowDrag(vec![row.path.clone()], title));
+                        }
                         if resp.double_clicked() {
                             new_selection = Some(row.uid);
                             open_inspector = true;
                         }
-                        trow.response().context_menu(|ui| row_menu(ui, row, item, reference, any_errors, &tab_names, settings_ro, &mut action));
+                        trow.response().context_menu(|ui| row_menu(ui, row, item, reference, any_errors, &tab_names, &active_kind, settings_ro, &mut action));
                         for c in &clickable {
-                            c.context_menu(|ui| row_menu(ui, row, item, reference, any_errors, &tab_names, settings_ro, &mut action));
+                            c.context_menu(|ui| row_menu(ui, row, item, reference, any_errors, &tab_names, &active_kind, settings_ro, &mut action));
                         }
                     });
                 });
@@ -4373,6 +4648,20 @@ impl eframe::App for App {
                 t.key_match = false;
                 t.tolerance = 12.0;
             }
+            if let Some(title) = std::env::var_os("OTODORI_EDIT") {
+                // Screenshot/test hook: open the editor; with a title, also save it.
+                if let Some(path) = self.selected.and_then(|u| self.tabs[self.active].rows.iter().find(|r| r.uid == u)).map(|r| r.path.clone()) {
+                    self.edit_command(EditCmd::Start, path.clone());
+                    let title = title.to_string_lossy().into_owned();
+                    if title != "1" {
+                        if let Some(ed) = self.meta_edit.as_mut() {
+                            ed.fields.title = title;
+                            ed.fields.bpm = "128".into();
+                        }
+                        self.edit_command(EditCmd::Save, path);
+                    }
+                }
+            }
             if std::env::var_os("OTODORI_REPORT").is_some() && self.report.is_none() {
                 self.report = Some(ReportForm { message: String::new(), include_crash: false, state: ReportState::Editing, focused: false });
             }
@@ -4420,8 +4709,8 @@ impl eframe::App for App {
 
 /// The search box: a 30 px pill with the icon at its start and a round clear button once there's
 /// text (Splice's search field, in our colours).
-fn search_field(ui: &mut egui::Ui, pal: &theme::Pal, text: &mut String, focus: &mut bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(260.0, 30.0), egui::Sense::hover());
+fn search_field(ui: &mut egui::Ui, pal: &theme::Pal, text: &mut String, focus: &mut bool, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 15.0, ui.visuals().extreme_bg_color);
     let icon = egui::pos2(rect.left() + 18.0, rect.center().y);
     ui.painter().circle_stroke(icon - egui::vec2(1.0, 1.0), 4.8, egui::Stroke::new(1.4, pal.muted));
@@ -4561,6 +4850,159 @@ fn header_label(
 }
 
 /// A raised card holding rows of settings.
+/// The tag editor in the details panel. Everything here is written into the file on Save.
+fn meta_form(ui: &mut egui::Ui, pal: &theme::Pal, ed: &mut MetaEdit, detected: Option<(String, String)>, cmd: &mut Option<EditCmd>) {
+    const LABEL_W: f32 = 92.0;
+    let saving = ed.saving.is_some();
+    ui.label(RichText::new(tr("Edit info")).font(theme::medium(15.0)).color(pal.text));
+    ui.add_space(3.0);
+    ui.label(RichText::new(tr("Saved into the file, so DJ apps see it too")).size(11.5).color(pal.faint));
+    ui.add_space(14.0);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let row = |ui: &mut egui::Ui, label: &str, value: &mut String, extra: Option<(&str, String)>| {
+        ui.horizontal(|ui| {
+            label_cell(ui, LABEL_W, RichText::new(label).size(12.0).color(pal.faint));
+            // Sized to fit exactly, so the panel never grows to hold the fields.
+            const BTN: f32 = 76.0;
+            let w = (ui.available_width() - if extra.is_some() { BTN + ui.spacing().item_spacing.x } else { 0.0 }).max(60.0);
+            ui.add_enabled_ui(!saving, |ui| {
+                ui.add_sized([w, 24.0], egui::TextEdit::singleline(value).margin(egui::Margin::symmetric(6, 4)).font(egui::FontId::proportional(12.5)));
+            });
+            if let Some((label, v)) = extra {
+                let enabled = !saving && *value != v;
+                let b = ui.add_enabled_ui(enabled, |ui| ui.add_sized([BTN, 24.0], egui::Button::new(RichText::new(label).size(11.5)))).inner;
+                if b.on_hover_text(v.clone()).clicked() {
+                    *value = v;
+                }
+            }
+        });
+    };
+    let f = &mut ed.fields;
+    row(ui, tr("Title"), &mut f.title, None);
+    row(ui, tr("Artist"), &mut f.artist, None);
+    row(ui, tr("Album"), &mut f.album, None);
+    row(ui, tr("Album artist"), &mut f.album_artist, None);
+    row(ui, tr("Genre"), &mut f.genre, None);
+    row(ui, tr("Year"), &mut f.year, None);
+    row(ui, "BPM", &mut f.bpm, detected.as_ref().map(|d| (tr("Detected"), d.0.clone())));
+    row(ui, tr("Key"), &mut f.key, detected.as_ref().map(|d| (tr("Detected"), d.1.clone())));
+    row(ui, tr("Comment"), &mut f.comment, None);
+    ui.horizontal(|ui| {
+        label_cell(ui, LABEL_W, RichText::new(tr("Cover")).size(12.0).color(pal.faint));
+        let state = match &ed.cover {
+            tags::Cover::Set(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            tags::Cover::Remove => tr("Will be removed").to_string(),
+            tags::Cover::Keep if ed.has_cover => String::new(),
+            tags::Cover::Keep => tr("None").to_string(),
+        };
+        if ui.add_enabled(!saving, egui::Button::new(RichText::new(tr("Choose…")).size(11.5))).clicked() {
+            *cmd = Some(EditCmd::PickCover);
+        }
+        let can_remove = ed.has_cover && ed.cover == tags::Cover::Keep || matches!(ed.cover, tags::Cover::Set(_));
+        if can_remove && ui.add_enabled(!saving, egui::Button::new(RichText::new(tr("Remove")).size(11.5))).clicked() {
+            *cmd = Some(EditCmd::RemoveCover);
+        }
+        if !state.is_empty() {
+            ui.add(egui::Label::new(RichText::new(state).size(11.5).color(pal.muted)).truncate());
+        }
+    });
+    if let Some(e) = &ed.error {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(ui.visuals().error_fg_color)).wrap());
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        let save = ui.add_enabled(!saving, egui::Button::new(if saving { tr("Saving…") } else { tr("Save") }).min_size(egui::vec2(90.0, 28.0)));
+        if save.clicked() {
+            *cmd = Some(EditCmd::Save);
+        }
+        if ui.add_enabled(!saving, egui::Button::new(tr("Cancel")).min_size(egui::vec2(70.0, 28.0))).clicked() {
+            *cmd = Some(EditCmd::Cancel);
+        }
+        if saving {
+            ui.spinner();
+        }
+    });
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !saving {
+        *cmd = Some(EditCmd::Cancel);
+    }
+}
+
+/// A small heading in the sidebar with a + on the right. True when + is clicked.
+fn side_section(ui: &mut egui::Ui, pal: &theme::Pal, title: &str, plus_tip: &str) -> bool {
+    ui.add_space(16.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+    ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(11.0), pal.faint);
+    let plus = egui::Rect::from_center_size(egui::pos2(rect.right() - 10.0, rect.center().y), egui::vec2(18.0, 18.0));
+    let r = ui.interact(plus, ui.scope_id().with(("side-plus", title)), egui::Sense::click()).on_hover_text(plus_tip);
+    if r.hovered() {
+        ui.painter().rect_filled(plus, 4.0, pal.hover);
+    }
+    let c = if r.hovered() { pal.text } else { pal.faint };
+    let s = egui::Stroke::new(1.3, c);
+    ui.painter().line_segment([plus.center() - egui::vec2(4.5, 0.0), plus.center() + egui::vec2(4.5, 0.0)], s);
+    ui.painter().line_segment([plus.center() - egui::vec2(0.0, 4.5), plus.center() + egui::vec2(0.0, 4.5)], s);
+    ui.add_space(2.0);
+    r.clicked()
+}
+
+/// One list in the sidebar: name, count, renaming in place, and a drop highlight for playlists.
+fn side_item(ui: &mut egui::Ui, pal: &theme::Pal, tab: &mut Tab, active: bool, takes_drops: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+    let drop_hover = takes_drops && resp.dnd_hover_payload::<RowDrag>().is_some();
+    let p = ui.painter();
+    if active || drop_hover {
+        p.rect_filled(rect, 6.0, pal.selected);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 6.0, pal.hover);
+    }
+    if drop_hover {
+        p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, pal.muted), egui::StrokeKind::Inside);
+    }
+    let mut x = rect.left() + 8.0;
+    if let Some(c) = tab.color {
+        p.circle_filled(egui::pos2(x + 3.0, rect.center().y), 3.5, Color32::from_rgb(c[0], c[1], c[2]));
+        x += 12.0;
+    }
+    if let Some((text, focused)) = &mut tab.rename {
+        let edit_rect = egui::Rect::from_min_max(egui::pos2(x - 2.0, rect.top() + 3.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 3.0));
+        let r = ui.put(edit_rect, egui::TextEdit::singleline(text).font(egui::FontId::proportional(13.0)).margin(egui::Margin::symmetric(2, 2)));
+        if !*focused {
+            r.request_focus();
+            *focused = true;
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if esc {
+            tab.rename = None;
+        } else if enter || r.lost_focus() {
+            let name = text.trim().to_string();
+            if !name.is_empty() {
+                tab.name = name;
+            }
+            tab.rename = None;
+        }
+        return resp;
+    }
+    let count = if tab.kind == Kind::Smart { tab.shown.0 } else { tab.rows.len() };
+    let count_text = if count > 0 || !tab.kind.is_union() { compact_count(count) } else { String::new() };
+    let count_w = if count_text.is_empty() { 0.0 } else {
+        let g = p.layout_no_wrap(count_text.clone(), egui::FontId::proportional(11.5), pal.faint);
+        let w = g.size().x;
+        p.galley(egui::pos2(rect.right() - 8.0 - w, rect.center().y - g.size().y / 2.0), g, pal.faint);
+        w + 10.0
+    };
+    let name_color = if active { pal.text } else { pal.muted };
+    let max_w = rect.right() - 8.0 - count_w - x;
+    let mut job = egui::text::LayoutJob::simple_singleline(tab.label(), egui::FontId::proportional(13.0), name_color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(20.0));
+    let g = p.layout_job(job);
+    p.galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, name_color);
+    if tab.scanning > 0 {
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
+    }
+    resp
+}
+
 fn card(ui: &mut egui::Ui, pal: &theme::Pal, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(pal.raised)
@@ -4875,6 +5317,7 @@ fn row_menu(
     reference: Option<u64>,
     any_errors: bool,
     tabs: &[(usize, String)],
+    kind: &Kind,
     settings: &Settings,
     action: &mut Option<Action>,
 ) {
@@ -4937,7 +5380,9 @@ fn row_menu(
         }
     }
     ui.separator();
-    for (label, remove) in [(tr("Copy to tab"), false), (tr("Move to tab"), true)] {
+    // Moving only makes sense out of a playlist; elsewhere a track is just added.
+    let options: &[(&str, bool)] = if *kind == Kind::Playlist { &[(tr("Add to playlist"), false), (tr("Move to playlist"), true)] } else { &[(tr("Add to playlist"), false)] };
+    for &(label, remove) in options {
         ui.menu_button(label, |ui| {
             for (i, name) in tabs {
                 if ui.button(name).clicked() {
@@ -4948,7 +5393,7 @@ fn row_menu(
             if !tabs.is_empty() {
                 ui.separator();
             }
-            if ui.button(tr("New tab")).clicked() {
+            if ui.button(tr("New playlist")).clicked() {
                 *action = Some(Action::Send { uid: row.uid, to: Target::New, remove });
                 ui.close();
             }
@@ -4967,7 +5412,12 @@ fn row_menu(
         pick(ui, action, Action::Reanalyze(row.uid));
     }
     ui.separator();
-    if ui.button(tr("Remove")).clicked() {
+    let remove = match kind {
+        Kind::Playlist => tr("Remove from playlist"),
+        Kind::Folder(_) => tr("Hide until the folder is rescanned"),
+        _ => tr("Remove from Otodori"),
+    };
+    if ui.button(remove).clicked() {
         pick(ui, action, Action::Remove(row.uid));
     }
     if any_errors && ui.button(tr("Remove failed tracks")).clicked() {
@@ -5075,10 +5525,4 @@ mod tests {
         assert!(quality_key(&a) > quality_key(&b));
     }
 
-    #[test]
-    fn default_tab_names() {
-        assert!(Tab::new("Tracks".into()).is_default_name());
-        assert!(Tab::new("Tab 3".into()).is_default_name());
-        assert!(!Tab::new("Techno".into()).is_default_name());
-    }
 }

@@ -319,6 +319,38 @@ fn push_tags(out: &mut Vec<String>, s: &str) {
     }
 }
 
+/// A fingerprint of a file's audio (codec, rate and the first packets), to check a tag edit
+/// left the sound untouched. None when Symphonia can't read the file.
+pub fn audio_sig(path: &Path) -> Option<String> {
+    let src = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).ok()?;
+    let track = format.default_track(TrackType::Audio)?;
+    let id = track.id;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio())?;
+    let mut sig = format!("{:?}/{:?}/{:?}", params.codec, params.sample_rate, params.channels);
+    let (mut n, mut bytes, mut hash) = (0u32, 0usize, 0u64);
+    while n < 400 {
+        match format.next_packet() {
+            Ok(Some(p)) if p.track_id == id => {
+                n += 1;
+                bytes += p.data.len();
+                for b in p.data.iter().step_by(97) {
+                    hash = hash.wrapping_mul(1_099_511_628_211).wrapping_add(*b as u64);
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    sig.push_str(&format!("/{n}/{bytes}/{hash:x}"));
+    Some(sig)
+}
+
 /// The picture embedded in the file, front cover first.
 pub fn embedded_art(path: &Path) -> Option<Vec<u8>> {
     use symphonia::core::meta::StandardVisualKey;
@@ -406,6 +438,25 @@ pub fn read_meta(path: &Path) -> Meta {
                         }
                     }
                 }
+            }
+        }
+    }
+    // Tags Symphonia doesn't reach (e.g. ID3 or INFO after a WAV's audio data): ask lofty.
+    if m.title.is_empty() {
+        if let Ok((f, _)) = crate::tags::read(path) {
+            m.title = clean_text(&f.title);
+            if m.artist.is_empty() {
+                m.artist = clean_text(&f.artist);
+            }
+            if m.album.is_empty() {
+                m.album = clean_text(&f.album);
+            }
+            if m.genre.is_empty() && !f.genre.is_empty() {
+                m.genre = clean_text(&f.genre);
+                push_tags(&mut m.tags, &f.genre);
+            }
+            if m.year.is_none() {
+                m.year = year_in(&f.year);
             }
         }
     }
