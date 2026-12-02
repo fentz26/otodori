@@ -2977,7 +2977,14 @@ impl App {
                             ui.add_space(10.0);
                             let right_w = if compact { 0.0 } else { 2.0 * 32.0 + 8.0 };
                             let mid_w = (ui.available_width() - right_w).max(80.0);
-                            let (mid, _) = ui.allocate_exact_size(egui::vec2(mid_w, H), egui::Sense::hover());
+                            // The song area (cover and text) opens Now Playing; its links and the progress line sit on top.
+                            let (mid, open) = ui.allocate_exact_size(egui::vec2(mid_w, H), egui::Sense::click());
+                            if open.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if open.clicked() {
+                                clicked = Some(PIcon::Lyrics);
+                            }
                             let art = egui::Rect::from_min_size(egui::pos2(mid.left(), mid.center().y - 18.0), egui::vec2(36.0, 36.0));
                             match &cover {
                                 Some(t) => {
@@ -2988,6 +2995,24 @@ impl App {
                                 }
                             }
                             if compact {
+                                // The small form: title and artist beside the cover, cut off with … when long.
+                                let tx = art.right() + 10.0;
+                                let max_w = (mid.right() - tx).max(20.0);
+                                let line = |text: &str, font: egui::FontId, color: Color32| {
+                                    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+                                    ui.painter().layout_job(job)
+                                };
+                                let t = line(&title, theme::medium(12.5), pal.text);
+                                let a = (!artist.is_empty()).then(|| line(&artist, egui::FontId::proportional(11.0), pal.muted));
+                                let gap = 1.0;
+                                let h = t.size().y + a.as_ref().map_or(0.0, |a| gap + a.size().y);
+                                let top = art.center().y - h / 2.0;
+                                let th = t.size().y;
+                                ui.painter().galley(egui::pos2(tx, top), t, pal.text);
+                                if let Some(a) = a {
+                                    ui.painter().galley(egui::pos2(tx, top + th + gap), a, pal.muted);
+                                }
                                 return;
                             }
                             let tx = art.right() + 10.0;
@@ -3016,7 +3041,8 @@ impl App {
                                 // files of the song it opens a menu to switch between them.
                                 let switchable = versions.len() > 1;
                                 let g = ui.painter().layout_no_wrap(badge.clone(), egui::FontId::proportional(9.5), pal.muted);
-                                let b = egui::Rect::from_min_size(egui::pos2(tx + t_w + 8.0, mid.center().y - 16.0), g.size() + egui::vec2(10.0, 3.0));
+                                // Centred on the title's line, whatever the two fonts measure.
+                                let b = egui::Rect::from_center_size(egui::pos2(tx + t_w + 8.0 + (g.size().x + 10.0) / 2.0, t_resp.rect.center().y), g.size() + egui::vec2(10.0, 3.0));
                                 let resp = ui.interact(b.expand(3.0), ui.scope_id().with("pb-badge"), if switchable { egui::Sense::click() } else { egui::Sense::hover() });
                                 let hot = switchable && (resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)));
                                 let ink = if hot { pal.text } else { pal.muted };
@@ -3024,7 +3050,7 @@ impl App {
                                     ui.painter().rect_filled(b, 4.0, pal.hover);
                                 }
                                 ui.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-                                ui.painter().galley(b.min + egui::vec2(5.0, 1.5), g, ink);
+                                ui.painter().galley(b.center() - g.size() / 2.0, g, ink);
                                 if switchable {
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3091,14 +3117,7 @@ impl App {
                                 if vol.hovered() && scroll != 0.0 {
                                     volume = (volume + scroll / 400.0).clamp(0.0, 1.0);
                                 }
-                                egui::Popup::menu(&vol)
-                                    .align(egui::RectAlign::TOP)
-                                    .gap(10.0)
-                                    .frame(egui::Frame::menu(ui.style()).inner_margin(egui::Margin::symmetric(14, 12)).corner_radius(12.0))
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                    .show(|ui| {
-                                        volume_bar(ui, pal, &mut volume);
-                                    });
+                                volume_hover(ui, pal, &vol, &mut volume);
                                 if player_icon(ui, pal, PIcon::Lyrics, self.show_lyrics).clicked() {
                                     clicked = Some(PIcon::Lyrics);
                                 }
@@ -3164,10 +3183,14 @@ impl App {
     }
 
     /// The full-window Now Playing view (cover, controls, lyrics, ambient colours).
-    fn now_playing(&mut self, ui: &mut egui::Ui) {
+    /// `t` is how far it has slid in (1 = covering the window, drawn as the window's content).
+    fn now_playing(&mut self, ui: &mut egui::Ui, t: f32) {
         let ctx = ui.ctx().clone();
-        self.tick_player(&ctx);
-        self.poll_mb();
+        if t >= 1.0 {
+            // While it slides, the list underneath keeps doing this.
+            self.tick_player(&ctx);
+            self.poll_mb();
+        }
         let Some(path) = self.player.track.clone() else { return };
         // Lyrics and cover for the playing song, looked up once per song.
         if self.lyrics.as_ref().map(|(p, _)| p) != Some(&path) {
@@ -3229,9 +3252,24 @@ impl App {
         };
         let opts = nowplaying::Options { ambient: self.settings.np_ambient, chill_after: self.settings.chill_after, text: pal.text, muted: pal.muted, background: pal.doc };
         let mut actions = Vec::new();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.doc)).show(ui, |ui| {
-            actions = nowplaying::show(ui, &mut self.np_state, &track, &opts);
-        });
+        if t >= 1.0 {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.doc)).show(ui, |ui| {
+                actions = nowplaying::show(ui, &mut self.np_state, &track, &opts);
+            });
+        } else {
+            // Slides up from the bottom, easing out (and back down, easing in).
+            let screen = ctx.content_rect();
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let id = egui::Id::unique("np-overlay");
+            ctx.set_transform_layer(egui::LayerId::new(egui::Order::Foreground, id), egui::emath::TSTransform::from_translation(egui::vec2(0.0, (1.0 - ease) * screen.height())));
+            egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(screen.min).constrain(false).fade_in(false).show(&ctx, |ui| {
+                // Takes the pointer so nothing underneath reacts through it.
+                let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(r, 0.0, pal.doc);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                actions = nowplaying::show(&mut inner, &mut self.np_state, &track, &opts);
+            });
+        }
         for a in actions {
             match a {
                 nowplaying::Action::Close => self.show_lyrics = false,
@@ -4039,6 +4077,10 @@ impl App {
                 (Some(sel), None) => self.play(sel),
                 _ => {}
             }
+        }
+        // Now Playing handles its own keys (Esc closes it).
+        if self.show_lyrics && self.player.track.is_some() {
+            return;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::A))) {
             self.picked = self.view_order().into_iter().collect();
@@ -5233,9 +5275,14 @@ impl eframe::App for App {
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
         self.refresh_union();
         self.poll_meta_save();
-        if self.show_lyrics && self.player.track.is_some() {
-            self.now_playing(ui);
+        // Now Playing slides up over the list and back down; once it covers the window, only it is drawn.
+        let np_t = ctx.animate_bool_with_time(egui::Id::unique("np-open"), self.show_lyrics && self.player.track.is_some(), 0.38);
+        if np_t >= 1.0 && self.show_lyrics && self.player.track.is_some() {
+            self.now_playing(ui, 1.0);
             return;
+        }
+        if np_t > 0.0 && self.player.track.is_some() {
+            self.now_playing(ui, np_t);
         }
         self.tick_player(&ctx);
         self.poll_mb();
@@ -6193,6 +6240,7 @@ impl eframe::App for App {
                     self.player.volume = 0.08;
                     self.play(p);
                     self.show_lyrics = std::env::var_os("OTODORI_LYRICS").is_some();
+                    self.player.compact = std::env::var_os("OTODORI_COMPACT").is_some();
                     if let (Some(s), Some(e)) = (std::env::var("OTODORI_SEEK").ok().and_then(|s| s.parse::<f64>().ok()), self.player.engine.as_mut()) {
                         e.seek(s);
                     }
@@ -6578,6 +6626,72 @@ fn quality_badge(tier: &str) -> &'static str {
         "DSD" => "DSD",
         _ => "",
     }
+}
+
+/// The volume slider that appears while the pointer is on the speaker (or on the slider itself),
+/// on a frosted-glass pill above it.
+fn volume_hover(ui: &egui::Ui, pal: &theme::Pal, icon: &egui::Response, volume: &mut f32) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::unique("pb-volume-pop");
+    let shown: Option<egui::Rect> = ctx.data(|d| d.get_temp(id));
+    let held: bool = ctx.data(|d| d.get_temp(id.with("held"))).unwrap_or(false);
+    let ptr = ctx.pointer_hover_pos();
+    // The pill, plus the gap between it and the speaker, so moving up to it doesn't close it.
+    let over = shown.zip(ptr).is_some_and(|(r, p)| r.expand(4.0).union(icon.rect).contains(p));
+    let want = icon.hovered() || over || held;
+    let t = ctx.animate_bool_with_time(id, want, if want { 0.12 } else { 0.18 });
+    if t <= 0.0 {
+        ctx.data_mut(|d| {
+            d.remove::<egui::Rect>(id);
+            d.remove::<bool>(id.with("held"));
+        });
+        return;
+    }
+    let gap = 8.0 + 4.0 * (1.0 - t);
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(icon.rect.center_top() - egui::vec2(0.0, gap))
+        .interactable(t > 0.5)
+        .show(&ctx, |ui| {
+            ui.set_opacity(t);
+            glass(pal).show(ui, |ui| volume_bar(ui, pal, volume));
+        });
+    let r = area.response.rect;
+    // Frosted rim: a soft highlight along the top edge.
+    let p = ctx.layer_painter(area.response.layer_id);
+    let mut mesh = egui::Mesh::default();
+    let top = egui::Rect::from_min_max(r.min + egui::vec2(r.height() * 0.5, 0.5), egui::pos2(r.right() - r.height() * 0.5, r.top() + 1.5));
+    let xs = [top.left(), top.center().x, top.right()];
+    let a = [0.0f32, 1.0, 0.0];
+    for (i, x) in xs.iter().enumerate() {
+        mesh.colored_vertex(egui::pos2(*x, top.top()), Color32::from_white_alpha((70.0 * a[i] * t) as u8));
+        mesh.colored_vertex(egui::pos2(*x, top.bottom()), Color32::from_white_alpha((70.0 * a[i] * t) as u8));
+    }
+    for i in 0..2u32 {
+        let k = i * 2;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 2, k + 3);
+    }
+    p.add(mesh);
+    let pressed = ctx.input(|i| i.pointer.primary_down());
+    let held = pressed && (held || ptr.is_some_and(|p| r.contains(p)));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, r);
+        d.insert_temp(id.with("held"), held);
+    });
+}
+
+/// Apple-style glass: the surface colour let through, a light rim and a wide soft shadow.
+fn glass(pal: &theme::Pal) -> egui::Frame {
+    let dark = pal.doc.r() < 128;
+    let fill = if dark { Color32::from_rgba_unmultiplied(pal.raised.r(), pal.raised.g(), pal.raised.b(), 170) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 185) };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, if dark { Color32::from_white_alpha(30) } else { Color32::from_black_alpha(18) }))
+        .corner_radius(16.0)
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 45 }) })
 }
 
 /// A slim volume bar with a speaker at each end, like Apple Music's.

@@ -779,23 +779,7 @@ fn chrome(ui: &egui::Ui, rect: Rect, fg: Color32, enabled: bool, out: &mut Vec<A
     }
     let p = ui.painter();
 
-    // Chevron, just right of the window buttons.
-    let center = Pos2::new(rect.left() + TRAFFIC_LIGHTS.x + 22.0, rect.top() + 16.0);
-    let (resp, hover, scale) = icon_button(ui, id.with("close"), center, 14.0, enabled);
-    if hover > 0.0 {
-        p.circle_filled(center, 14.0, fg.gamma_multiply(0.12 * hover));
-    }
-    let (w, h) = (6.5 * scale, 3.4 * scale);
-    let col = fg.gamma_multiply(egui::lerp(0.7..=1.0, hover));
-    p.line(
-        vec![center + Vec2::new(-w, -h * 0.5), center + Vec2::new(0.0, h * 0.5 + 0.6), center + Vec2::new(w, -h * 0.5)],
-        Stroke::new(2.0, col),
-    );
-    if resp.clicked() {
-        out.push(Action::Close);
-    }
-
-    // Grab handle.
+    // The grab handle, the one close control (Esc too).
     let hc = Pos2::new(rect.center().x, rect.top() + 12.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let hr = ui.interact(Rect::from_center_size(hc, Vec2::new(64.0, 20.0)), id.with("handle"), sense);
