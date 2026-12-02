@@ -486,37 +486,60 @@ fn install_crash_log() {
     }));
 }
 
-/// Puts the window buttons so the close button's centre sits at (x, y) points from the window's
-/// top-left corner, keeping their own spacing. Works from where they are now (not where they were
-/// first seen), so it's right whatever macOS did to them before.
+/// The window buttons' geometry, measured from AppKit (window points).
+#[derive(Clone, Copy, Default)]
+struct Lights {
+    /// Height of the window's title bar area.
+    titlebar: f64,
+    /// Where the zoom button ends, from the window's left edge.
+    right: f64,
+    /// The gap macOS leaves between two buttons.
+    gap: f64,
+}
+
+/// Puts the window buttons on a row centred `y` points from the window top, inset from the left by
+/// as much as from the top (so they sit evenly in the corner), keeping macOS's own spacing. Works
+/// from where they are now, so it is right whatever AppKit did to them before. Returns what it measured.
 #[cfg(target_os = "macos")]
-fn place_window_buttons(frame: &eframe::Frame, x: f64, y: f64) {
+fn place_window_buttons(frame: &eframe::Frame, y: Option<f64>) -> Option<Lights> {
     use objc2_app_kit::{NSView, NSWindowButton};
     use objc2_foundation::NSPoint;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = frame.window_handle() else { return };
-    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    let handle = frame.window_handle().ok()?;
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return None };
     // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
     let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
-    let Some(window) = view.window() else { return };
-    let Some(content) = window.contentView() else { return };
+    let window = view.window()?;
+    let content = window.contentView()?;
     let height = content.frame().size.height;
-    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else { return };
-    let Some(sv) = (unsafe { close.superview() }) else { return };
-    let f = close.frame();
-    let now = NSPoint::new(f.origin.x + f.size.width / 2.0, f.origin.y + f.size.height / 2.0);
-    // Window coordinates run up from the bottom-left; convert the target into the buttons' own view.
-    let want = sv.convertPoint_fromView(NSPoint::new(x, height - y), None);
-    let (dx, dy) = (want.x - now.x, want.y - now.y);
-    if dx.abs() < 0.25 && dy.abs() < 0.25 {
-        return;
-    }
-    for k in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
-        if let Some(b) = window.standardWindowButton(k) {
-            let o = b.frame().origin;
-            b.setFrameOrigin(NSPoint::new(o.x + dx, o.y + dy));
+    // The title bar is what the content layout rect leaves out at the top.
+    let titlebar = (height - window.contentLayoutRect().size.height).max(0.0);
+    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
+    let buttons: Vec<_> = kinds.iter().filter_map(|k| window.standardWindowButton(*k)).collect();
+    let close = buttons.first()?;
+    let sv = unsafe { close.superview() }?;
+    // Where things are now, in window coordinates (y up from the bottom).
+    let to_win = |b: &objc2::rc::Retained<objc2_app_kit::NSButton>| {
+        let f = b.frame();
+        let o = sv.convertPoint_toView(f.origin, None);
+        (o.x, o.y, f.size.width, f.size.height)
+    };
+    let (cx, cy, w, h) = to_win(close);
+    let gap = buttons.get(1).map(|b| to_win(b).0 - (cx + w)).unwrap_or(6.0);
+    let centre_y = y.unwrap_or(titlebar / 2.0);
+    // Equal margins: the close button is as far from the left edge as from the top.
+    let inset = centre_y - h / 2.0;
+    let (want_x, want_y) = (inset, height - centre_y - h / 2.0);
+    let (dx, dy) = (want_x - cx, want_y - cy);
+    if dx.abs() >= 0.25 || dy.abs() >= 0.25 {
+        for b in &buttons {
+            let f = b.frame();
+            // The move is the same in the buttons' view as in the window (no scaling between them).
+            b.setFrameOrigin(NSPoint::new(f.origin.x + dx, f.origin.y + if sv.isFlipped() { -dy } else { dy }));
         }
     }
+    let right = want_x + (buttons.len() as f64) * w + (buttons.len().saturating_sub(1) as f64) * gap;
+    Some(Lights { titlebar, right, gap })
 }
 
 /// The app's name in the macOS menu bar, even when run as a bare binary.
@@ -1895,6 +1918,8 @@ struct App {
     lights_hidden: bool,
     /// The top bar's vertical middle (points from the window top), where the window buttons line up.
     toolbar_mid: f32,
+    /// The window buttons' measured geometry, in app points.
+    lights: Lights,
     /// When another list was opened, for the list's fade-in.
     switched_at: Instant,
     shown_list: u64,
@@ -2020,6 +2045,7 @@ impl App {
             want_lights_hidden: false,
             lights_hidden: false,
             toolbar_mid: 33.0,
+            lights: Lights::default(),
             switched_at: Instant::now(),
             shown_list: 0,
             art: ArtView::default(),
@@ -3149,7 +3175,8 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, pal: &theme::Pal) {
         let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
         // Room for the window buttons on macOS, which sit at the sidebar's top.
-        let top = if cfg!(target_os = "macos") && !fullscreen { 46.0 } else { 12.0 };
+        // Lists start below the title bar (where the window buttons are), plus the same air again as the gap between buttons.
+        let top = if cfg!(target_os = "macos") && !fullscreen && self.lights.titlebar > 0.0 { (self.lights.titlebar + 2.0 * self.lights.gap) as f32 + 6.0 } else { 12.0 };
         let mut select: Option<usize> = None;
         let mut delete: Option<usize> = None;
         let mut rescan: Option<usize> = None;
@@ -4671,8 +4698,15 @@ impl App {
                             }
                             ui.painter().circle_filled(egui::pos2(r.left() + 9.0, r.center().y), 3.5, theme::tier_color(&tier, pal));
                             ui.painter().text(egui::pos2(r.left() + 20.0, r.center().y), egui::Align2::LEFT_CENTER, &tier, egui::FontId::proportional(12.0), pal.text);
-                            ui.painter().text(egui::pos2(r.left() + 110.0, r.center().y), egui::Align2::LEFT_CENTER, &detail, egui::FontId::proportional(11.5), pal.muted);
-                            ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, fmt_size(v.size), egui::FontId::proportional(11.5), pal.faint);
+                            // Size on the right; the format gets the room left between, cut off with … if it's long.
+                            let size_g = ui.painter().layout_no_wrap(fmt_size(v.size), egui::FontId::proportional(11.5), pal.faint);
+                            let size_w = size_g.size().x;
+                            ui.painter().galley(egui::pos2(r.right() - 6.0 - size_w, r.center().y - size_g.size().y / 2.0), size_g, pal.faint);
+                            let max_w = (r.right() - 6.0 - size_w - 10.0) - (r.left() + 110.0);
+                            let mut job = egui::text::LayoutJob::simple_singleline(detail.clone(), egui::FontId::proportional(11.5), pal.muted);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(10.0));
+                            let g = ui.painter().layout_job(job);
+                            ui.painter().galley(egui::pos2(r.left() + 110.0, r.center().y - g.size().y / 2.0), g, pal.muted);
                             let resp = resp.on_hover_text(analyze::clean_text(&v.path.to_string_lossy()));
                             if resp.clicked() && !is_this {
                                 *action = Some(Action::Select(v.uid));
@@ -5107,10 +5141,13 @@ impl eframe::App for App {
             // lays them out again on resize and focus changes.
             let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             if !fullscreen {
-                // The top bar's middle is in app points; the interface-size setting scales them to window points.
-                let zoom = ctx.zoom_factor();
-                let (x, y) = if self.settings.sidebar_hover && !self.show_lyrics { (21.5, self.toolbar_mid * zoom) } else { (15.5, 16.0) };
-                place_window_buttons(_frame, x, y as f64);
+                // Hidden sidebar: on the top bar's middle (app points scaled by the interface size to
+                // window points). Otherwise: on the title bar's middle, as macOS would.
+                let zoom = ctx.zoom_factor() as f64;
+                let row = (self.settings.sidebar_hover && !self.show_lyrics).then(|| self.toolbar_mid as f64 * zoom);
+                if let Some(l) = place_window_buttons(_frame, row) {
+                    self.lights = Lights { titlebar: l.titlebar / zoom, right: l.right / zoom, gap: l.gap / zoom };
+                }
             }
         }
 
@@ -5155,6 +5192,7 @@ impl eframe::App for App {
         let mut list_rect = egui::Rect::NOTHING;
         let mut toggle_insp = false;
         let mut toolbar_mid_now: Option<f32> = None;
+        let lights = self.lights;
         let mut open_settings_tb = false;
         let inspector_on = self.inspector_open;
         let mut play_now: Option<PathBuf> = None;
@@ -5277,8 +5315,9 @@ impl eframe::App for App {
                 // Line the search box up with the table's text, not the row edge.
                 ui.add_space(CELL_PAD - 6.0);
                 if hover_mode && cfg!(target_os = "macos") && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-                    // The window buttons sit over the card's corner in this mode.
-                    ui.add_space(78.0);
+                    // Clear the window buttons, then leave the gap macOS puts between them, doubled.
+                    let clear = lights.right as f32 + 2.0 * lights.gap as f32;
+                    ui.add_space((clear - (ui.cursor().left() - ui.ctx().content_rect().left())).max(0.0));
                 }
                 if side_toggle(ui, &pal, !hover_mode).on_hover_text(if hover_mode { tr("Keep the sidebar open") } else { tr("Hide the sidebar") }).clicked() {
                     settings.sidebar_hover = !settings.sidebar_hover;
