@@ -72,7 +72,23 @@ pub struct Analysis {
     pub cutoff_sharp: bool,
 }
 
+/// Apple Music's line: Hi-Res Lossless is above 48 kHz; up to 48 kHz is Lossless (even at 24-bit).
+pub fn lossless_tier(rate: u32) -> &'static str {
+    if rate > 48_000 { "Hi-Res" } else { "Lossless" }
+}
+
 impl Analysis {
+    /// Re-applies the tier rule to an analysis made under an older rule, from its stored format.
+    pub fn retier(&mut self) {
+        if !matches!(self.tier.as_str(), "Lossless" | "Hi-Res") {
+            return;
+        }
+        let khz = self.quality.split(" · ").find(|p| p.ends_with("kHz")).and_then(|p| p.trim_end_matches("kHz").trim().parse::<f32>().ok());
+        if let Some(k) = khz {
+            self.tier = lossless_tier((k * 1000.0).round() as u32).to_string();
+        }
+    }
+
     /// Lossless or hi-res file whose spectrum stops like a lossy encode's.
     pub fn looks_upscaled(&self) -> bool {
         let lossless = matches!(self.tier.as_str(), "Lossless" | "Hi-Res");
@@ -978,13 +994,7 @@ fn decode_mono(path: &Path, bits_hint: Option<u32>, advanced: bool) -> Result<De
     }
     parts.push(layout(channels));
     parts.push(kbps(bytes, duration));
-    let tier = if !lossless {
-        "Lossy"
-    } else if rate > 48000 || bits.is_some_and(|b| b > 16) {
-        "Hi-Res"
-    } else {
-        "Lossless"
-    };
+    let tier = if !lossless { "Lossy" } else { lossless_tier(rate) };
 
     let lufs = loud.as_ref().and_then(|l| l.loudness_global().ok()).filter(|v| v.is_finite()).map(|v| v as f32);
     let true_peak = loud.as_ref().and_then(|l| {
