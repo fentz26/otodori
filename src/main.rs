@@ -361,6 +361,9 @@ struct Player {
     compact: bool,
     /// Where the user moved the bar to, from its home at the bottom centre.
     offset: egui::Vec2,
+    /// The playing song's files (Atmos, Hi-Res, Lossless, lossy…), worked out once per track.
+    /// Keyed by the track and how many rows were analysed, so it fills in as analysis finishes.
+    versions: Option<((PathBuf, usize), Vec<nowplaying::Version>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2766,6 +2769,63 @@ impl App {
         self.player.playing = true;
     }
 
+    /// The playing song's files, best first: same title and artist, lengths within 3 s.
+    fn track_versions(&mut self) -> Vec<nowplaying::Version> {
+        let Some(path) = self.player.track.clone() else { return Vec::new() };
+        let rows = || self.tabs.iter().flat_map(|t| t.rows.iter());
+        let done = rows().filter(|r| matches!(r.state, State::Done(_))).count();
+        if let Some((k, v)) = &self.player.versions {
+            if k.0 == path && k.1 == done {
+                return v.clone();
+            }
+        }
+        let mut out: Vec<(f32, nowplaying::Version)> = Vec::new();
+        if let Some(State::Done(a)) = rows().find(|r| r.path == path).map(|r| &r.state) {
+            let (kt, ka) = song_key(&a.title, &a.artist);
+            let mut seen = std::collections::HashSet::new();
+            for r in rows() {
+                let State::Done(b) = &r.state else { continue };
+                if kt.is_empty() || !seen.insert(&r.path) {
+                    continue;
+                }
+                let (t, ar) = song_key(&b.title, &b.artist);
+                if t != kt || !(ar == ka || ar.is_empty() || ka.is_empty()) || (b.duration - a.duration).abs() > 3.0 {
+                    continue;
+                }
+                let q = qparts(&b.quality);
+                let label = match quality_badge(&b.tier) {
+                    "" => q.codec.to_string(),
+                    s => s.to_string(),
+                };
+                let detail: Vec<&str> = if b.tier == "Lossy" { vec![q.codec, q.bitrate] } else { vec![q.codec, q.bits, q.rate, q.channels] };
+                let detail = detail.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                out.push((tier_rank(&b.tier), nowplaying::Version { label, detail, path: r.path.clone() }));
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let v: Vec<_> = out.into_iter().map(|(_, v)| v).collect();
+        self.player.versions = Some(((path, done), v.clone()));
+        v
+    }
+
+    /// Carries on from the same moment in another file of the playing song.
+    fn switch_version(&mut self, to: PathBuf) {
+        if self.player.track.as_ref() == Some(&to) {
+            return;
+        }
+        let Some(e) = self.player.engine.as_mut() else { return };
+        let (pos, playing) = (e.position(), e.is_playing());
+        e.load(&to, pos);
+        if !playing {
+            e.pause();
+        }
+        let versions = self.player.versions.take().map(|((_, done), v)| (done, v));
+        self.player.track = Some(to.clone());
+        if let Some((done, v)) = versions {
+            self.player.versions = Some(((to, done), v));
+        }
+    }
+
     fn toggle_play(&mut self) {
         let Some(e) = self.player.engine.as_mut() else {
             if let Some(p) = self.player.track.clone() {
@@ -2819,7 +2879,10 @@ impl App {
         }
         let cur = self.player.track.clone()?;
         let tab = &self.tabs[self.active];
-        let order: Vec<&PathBuf> = tab.view.as_ref().map(|(_, items)| items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| &r.path)).collect()).unwrap_or_default();
+        let items: &[Item] = tab.view.as_ref().map(|(_, items)| items.as_slice()).unwrap_or(&[]);
+        let order: Vec<&PathBuf> = items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| &r.path)).collect();
+        // Playing another version of a grouped song counts as being on that song.
+        let here = order.iter().position(|p| **p == cur).or_else(|| items.iter().position(|it| it.versions.iter().any(|&v| tab.rows.get(v).is_some_and(|r| r.path == cur))));
         if order.is_empty() {
             return None;
         }
@@ -2828,7 +2891,7 @@ impl App {
             let seed = Instant::now().elapsed().subsec_nanos() as usize ^ now_secs() as usize;
             order[seed.wrapping_mul(2_654_435_761) % n].clone()
         } else {
-            match order.iter().position(|p| **p == cur) {
+            match here {
                 Some(i) if forward => order[(i + 1) % order.len()].clone(),
                 Some(i) => order[(i + order.len() - 1) % order.len()].clone(),
                 None => order[0].clone(),
@@ -2850,7 +2913,13 @@ impl App {
             Some((_, name)) => (name.clone(), String::new(), String::new(), 0.0, String::new()),
             None => (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), String::new(), String::new(), 0.0, String::new()),
         };
-        let badge = quality_badge(&tier);
+        let versions = self.track_versions();
+        let current = versions.iter().position(|v| v.path == path).unwrap_or(0);
+        let badge = match quality_badge(&tier) {
+            "" if versions.len() > 1 => versions[current].label.clone(),
+            b => b.to_string(),
+        };
+        let mut pick_version: Option<usize> = None;
         let cover = (self.art.path.as_ref() == Some(&path)).then(|| self.art.texture.clone()).flatten();
         let (pos, dur) = match &self.player.engine {
             Some(e) => (e.position(), e.duration().unwrap_or(duration as f64)),
@@ -2943,11 +3012,35 @@ impl App {
                                 go = Some(Action::Play(PathBuf::new()));
                             }
                             if !badge.is_empty() {
-                                // The quality, as a small outlined pill beside the title.
-                                let g = ui.painter().layout_no_wrap(badge.to_string(), egui::FontId::proportional(9.5), pal.muted);
+                                // The quality, as a small outlined pill beside the title. With other
+                                // files of the song it opens a menu to switch between them.
+                                let switchable = versions.len() > 1;
+                                let g = ui.painter().layout_no_wrap(badge.clone(), egui::FontId::proportional(9.5), pal.muted);
                                 let b = egui::Rect::from_min_size(egui::pos2(tx + t_w + 8.0, mid.center().y - 16.0), g.size() + egui::vec2(10.0, 3.0));
+                                let resp = ui.interact(b.expand(3.0), ui.scope_id().with("pb-badge"), if switchable { egui::Sense::click() } else { egui::Sense::hover() });
+                                let hot = switchable && (resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)));
+                                let ink = if hot { pal.text } else { pal.muted };
+                                if hot {
+                                    ui.painter().rect_filled(b, 4.0, pal.hover);
+                                }
                                 ui.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-                                ui.painter().galley(b.min + egui::vec2(5.0, 1.5), g, pal.muted);
+                                ui.painter().galley(b.min + egui::vec2(5.0, 1.5), g, ink);
+                                if switchable {
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    egui::Popup::menu(&resp)
+                                        .align(egui::RectAlign::TOP_START)
+                                        .align_alternatives(&[egui::RectAlign::BOTTOM_START])
+                                        .gap(8.0)
+                                        .frame(egui::Frame::menu(ui.style()).inner_margin(egui::Margin::symmetric(6, 6)).corner_radius(10.0))
+                                        .show(|ui| {
+                                            if let Some(i) = nowplaying::version_menu(ui, &versions, current, pal.text, pal.muted, pal.hover) {
+                                                pick_version = Some(i);
+                                                ui.close();
+                                            }
+                                        });
+                                }
                             }
                             let mut x = tx;
                             let sub_y = mid.center().y - 1.0;
@@ -3018,6 +3111,9 @@ impl App {
         }
         if toggle_compact {
             self.player.compact = !self.player.compact;
+        }
+        if let Some(v) = pick_version.and_then(|i| versions.get(i)) {
+            self.switch_version(v.path.clone());
         }
         if (volume - self.player.volume).abs() > f32::EPSILON {
             self.player.volume = volume;
@@ -3106,6 +3202,13 @@ impl App {
             None => (0.0, duration, false),
         };
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
+        let versions = self.track_versions();
+        let current = versions.iter().position(|v| v.path == path).unwrap_or(0);
+        // A lossy file still gets a badge (its codec) when there are better versions to switch to.
+        let badge = match quality_badge(&tier) {
+            "" if versions.len() > 1 => versions[current].label.as_str(),
+            b => b,
+        };
         let cover = self.np_cover.as_ref().filter(|(p, _)| *p == path).and_then(|(_, t)| t.clone());
         let lyrics = self.lyrics.as_ref().and_then(|(_, l)| l.as_ref());
         let track = nowplaying::Track {
@@ -3113,7 +3216,9 @@ impl App {
             artist: &artist,
             album: &album,
             cover: cover.as_ref(),
-            badge: quality_badge(&tier),
+            badge,
+            versions: &versions,
+            current,
             position: pos,
             duration: dur,
             playing,
@@ -3156,6 +3261,11 @@ impl App {
                     self.player.volume = v;
                     if let Some(e) = self.player.engine.as_mut() {
                         e.set_volume(v);
+                    }
+                }
+                nowplaying::Action::Version(i) => {
+                    if let Some(v) = versions.get(i) {
+                        self.switch_version(v.path.clone());
                     }
                 }
                 nowplaying::Action::GoToArtist => self.apply(Action::Search(artist.clone())),

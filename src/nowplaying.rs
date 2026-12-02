@@ -32,6 +32,10 @@ pub struct Track<'a> {
     pub cover: Option<&'a egui::TextureHandle>,
     /// e.g. "Hi-Res Lossless", "Lossless", "Dolby Atmos"; empty = no badge.
     pub badge: &'a str,
+    /// Every file of this song, best first; with more than one the badge opens a menu to switch.
+    pub versions: &'a [Version],
+    /// Which of [Track::versions] is playing.
+    pub current: usize,
     /// Playback position in seconds.
     pub position: f64,
     /// Track length in seconds (0 when unknown).
@@ -43,6 +47,54 @@ pub struct Track<'a> {
     pub volume: f32,
     /// Lyrics for the track; without them the controls column is centred.
     pub lyrics: Option<&'a lyrics::Lyrics>,
+}
+
+/// One file of the playing song, as the version menu lists it.
+#[derive(Clone, Debug)]
+pub struct Version {
+    /// "Dolby Atmos", "Hi-Res Lossless", "Lossless", or the codec for lossy files.
+    pub label: String,
+    /// Codec, bit depth, sample rate (or bitrate), channels.
+    pub detail: String,
+    pub path: std::path::PathBuf,
+}
+
+/// The version menu's rows: a check on the playing one, the name, and its format on the right.
+/// Returns the clicked row.
+pub fn version_menu(ui: &mut egui::Ui, versions: &[Version], current: usize, text: Color32, muted: Color32, hover: Color32) -> Option<usize> {
+    let mut picked = None;
+    let label_font = theme::medium(12.5);
+    let detail_font = FontId::proportional(11.5);
+    // As wide as the widest row needs, so details line up on the right.
+    let need = versions
+        .iter()
+        .map(|v| {
+            let l = ui.painter().layout_no_wrap(v.label.clone(), label_font.clone(), text).size().x;
+            let d = ui.painter().layout_no_wrap(v.detail.clone(), detail_font.clone(), muted).size().x;
+            28.0 + l + 24.0 + d + 10.0
+        })
+        .fold(200.0f32, f32::max);
+    for (i, v) in versions.iter().enumerate() {
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(need, 30.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, hover);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let p = ui.painter();
+        let cy = r.center().y;
+        if i == current {
+            let s = Stroke::new(1.5, text);
+            let o = Pos2::new(r.left() + 13.0, cy);
+            p.line_segment([o + Vec2::new(-4.0, 0.0), o + Vec2::new(-1.2, 3.0)], s);
+            p.line_segment([o + Vec2::new(-1.2, 3.0), o + Vec2::new(4.5, -3.5)], s);
+        }
+        p.text(Pos2::new(r.left() + 28.0, cy), egui::Align2::LEFT_CENTER, &v.label, label_font.clone(), text);
+        p.text(Pos2::new(r.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, &v.detail, detail_font.clone(), muted);
+        if resp.clicked() {
+            picked = Some(i);
+        }
+    }
+    picked
 }
 
 /// Something the user asked for; the caller applies it.
@@ -62,6 +114,8 @@ pub enum Action {
     GoToArtist,
     GoToAlbum,
     GoToTrack,
+    /// Switch to this entry of [Track::versions], keeping the position.
+    Version(usize),
 }
 
 /// How the view looks and behaves.
@@ -584,11 +638,33 @@ fn progress(ui: &egui::Ui, st: &mut State, c: &Rect, t: &Track, fg: Color32, sub
         st.remaining = !st.remaining;
     }
     if !t.badge.is_empty() {
+        let switchable = enabled && t.versions.len() > 1;
         let g = line(ui, t.badge, theme::medium(10.0), c.width() * 0.5);
         let size = g.size() + Vec2::new(12.0, 3.0);
         let r = Rect::from_center_size(Pos2::new(c.center().x, y + 7.0), size);
-        p.rect_filled(r, size.y * 0.5, fg.gamma_multiply(0.12));
-        p.galley(r.min + Vec2::new(6.0, 1.5), g, sub);
+        let resp = ui.interact(r.expand(3.0), id.with("badge"), if switchable { Sense::click() } else { Sense::hover() });
+        let hot = switchable && (resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)));
+        let p = ui.painter();
+        p.rect_filled(r, size.y * 0.5, fg.gamma_multiply(if hot { 0.22 } else { 0.12 }));
+        let ink = if hot { fg } else { sub };
+        p.galley(r.min + Vec2::new(6.0, 1.5), g, ink);
+        if switchable {
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let hover = ui.visuals().widgets.hovered.weak_bg_fill;
+            let (text, muted) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color());
+            egui::Popup::menu(&resp)
+                .align(egui::RectAlign::BOTTOM)
+                .gap(8.0)
+                .frame(egui::Frame::menu(ui.style()).inner_margin(egui::Margin::symmetric(6, 6)).corner_radius(10.0))
+                .show(|ui| {
+                    if let Some(i) = version_menu(ui, t.versions, t.current, text, muted, hover) {
+                        out.push(Action::Version(i));
+                        ui.close();
+                    }
+                });
+        }
     }
 }
 
