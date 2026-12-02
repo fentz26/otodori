@@ -4533,7 +4533,7 @@ impl App {
         let mut open_room = false;
         // Live channel levels when the selected track is the one playing.
         let levels: Vec<f32> = match (&self.player.engine, &self.player.track) {
-            (Some(e), Some(p)) if Some(p) == selected_path.as_ref() && e.is_playing() => e.levels(),
+            (Some(e), Some(p)) if Some(p) == selected_path.as_ref() && e.is_playing() => spatial::perceptual(&e.levels()),
             _ => Vec::new(),
         };
         // Other files of this song, from the list's grouping.
@@ -5354,7 +5354,7 @@ impl eframe::App for App {
                 State::Done(a) => {
                     let layout_name = qparts(&a.quality).channels.to_string();
                     let playing = self.player.track.as_ref() == Some(&r.path);
-                    let levels = if playing { self.player.engine.as_ref().map(|e| e.levels()).unwrap_or_default() } else { Vec::new() };
+                    let levels = if playing { self.player.engine.as_ref().map(|e| spatial::perceptual(&e.levels())).unwrap_or_default() } else { Vec::new() };
                     let n = (channel_count(&layout_name).round() as usize).max(levels.len());
                     Some((spatial::layout(n, &layout_name), levels, a.title.clone()))
                 }

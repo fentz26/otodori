@@ -22,6 +22,40 @@ pub struct Speaker {
     pub z: f32,
 }
 
+/// Meter levels as the eye reads them: RMS (0..=1) to a 45 dB scale, so ordinary music at
+/// -15 dBFS shows about two thirds lit and its dynamics are visible.
+pub fn perceptual(levels: &[f32]) -> Vec<f32> {
+    levels.iter().map(|&l| if l <= 1e-5 { 0.0 } else { ((20.0 * l.log10() + 45.0) / 45.0).clamp(0.0, 1.0) }).collect()
+}
+
+/// Object dots for formats whose objects aren't decoded (Dolby Atmos in E-AC-3 JOC: ffmpeg only
+/// gives the 5.1 bed). Each object is lit from the bed speakers nearest to it, so the energy
+/// moving around the bed shows on the dome. An estimate, not the stream's object positions.
+pub fn spread_to_objects(speakers: &[Speaker], levels: &[f32]) -> Vec<f32> {
+    let mut out = levels.to_vec();
+    if levels.len() >= speakers.len() || levels.is_empty() {
+        return out;
+    }
+    out.resize(speakers.len(), 0.0);
+    for (i, s) in speakers.iter().enumerate().skip(levels.len()) {
+        if !s.is_object() {
+            continue;
+        }
+        let (mut sum, mut wsum) = (0.0f32, 0.0f32);
+        for (j, b) in speakers.iter().enumerate().take(levels.len()) {
+            if b.is_lfe() {
+                continue;
+            }
+            let d2 = (s.x - b.x).powi(2) + (s.y - b.y).powi(2) + (s.z - b.z).powi(2);
+            let w = (-d2 / 0.35).exp();
+            sum += w * levels[j];
+            wsum += w;
+        }
+        out[i] = if wsum > 0.0 { 0.9 * sum / wsum } else { 0.0 };
+    }
+    out
+}
+
 impl Speaker {
     /// The low-frequency effects channel (drawn as a small square).
     pub fn is_lfe(&self) -> bool {
@@ -322,6 +356,7 @@ pub fn show(ui: &mut egui::Ui, speakers: &[Speaker], levels: &[f32], style: &Spa
     let dt = meter.time.map_or(1.0, |t| (now - t) as f32).clamp(0.0, 1.0);
     meter.time = Some(now);
     meter.levels.truncate(speakers.len());
+    let levels = spread_to_objects(speakers, levels);
     if smooth(&mut meter.levels, &levels[..levels.len().min(speakers.len())], dt) {
         ui.ctx().request_repaint();
     }

@@ -334,6 +334,7 @@ pub fn show(
     let moving = view.step(Gesture::read(ui, &response), now, dt, focused);
 
     view.levels.truncate(speakers.len());
+    let levels = crate::spatial::spread_to_objects(speakers, levels);
     let levels_moving = smooth(&mut view.levels, &levels[..levels.len().min(speakers.len())], dt);
     if moving || levels_moving {
         ui.ctx().request_repaint();
