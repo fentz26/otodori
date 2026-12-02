@@ -2932,7 +2932,9 @@ impl App {
         // Where the user dragged it, kept inside the list.
         let center = home + self.player.offset;
         let half = egui::vec2(w, H) / 2.0;
-        let center = egui::pos2(center.x.clamp(list.left() + half.x + 8.0, list.right() - half.x - 8.0), center.y.clamp(list.top() + half.y + 44.0, list.bottom() - half.y - 8.0));
+        // Kept inside the list; when the list is smaller than the bar, centred on it (clamp would panic).
+        let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { (lo + hi) / 2.0 };
+        let center = egui::pos2(keep(center.x, list.left() + half.x + 8.0, list.right() - half.x - 8.0), keep(center.y, list.top() + half.y + 44.0, list.bottom() - half.y - 8.0));
         let rect = egui::Rect::from_center_size(center, egui::vec2(w, H));
         let mut clicked: Option<PIcon> = None;
         let mut seek_to: Option<f64> = None;
