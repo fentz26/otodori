@@ -333,6 +333,28 @@ mod menubar {
     }
 }
 
+/// The player bar's state. Sound comes with the playback engine; this is the bar and its controls.
+#[derive(Default)]
+struct Player {
+    track: Option<PathBuf>,
+    playing: bool,
+    shuffle: bool,
+    repeat: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PIcon {
+    Shuffle,
+    Prev,
+    Play,
+    Pause,
+    Next,
+    Repeat,
+    Lyrics,
+    Queue,
+    Volume,
+}
+
 struct MetaEdit {
     path: PathBuf,
     fields: tags::Fields,
@@ -427,40 +449,6 @@ fn install_crash_log() {
         }
         previous(info);
     }));
-}
-
-/// Moves the window buttons by (dx, dy) points from where macOS puts them (0, 0 = back home),
-/// so they can sit inside the floating sidebar card.
-#[cfg(target_os = "macos")]
-fn offset_window_buttons(frame: &eframe::Frame, dx: f64, dy: f64) {
-    use objc2_app_kit::{NSView, NSWindowButton};
-    use objc2_foundation::NSPoint;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    static HOME: std::sync::Mutex<Option<[(f64, f64); 3]>> = std::sync::Mutex::new(None);
-    let Ok(handle) = frame.window_handle() else { return };
-    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
-    // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
-    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
-    let Some(window) = view.window() else { return };
-    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
-    let mut home = HOME.lock().unwrap_or_else(|e| e.into_inner());
-    if home.is_none() {
-        let mut v = [(0.0, 0.0); 3];
-        for (i, k) in kinds.iter().enumerate() {
-            if let Some(b) = window.standardWindowButton(*k) {
-                let f = b.frame();
-                v[i] = (f.origin.x, f.origin.y);
-            }
-        }
-        *home = Some(v);
-    }
-    let Some(v) = *home else { return };
-    for (i, k) in kinds.iter().enumerate() {
-        if let Some(b) = window.standardWindowButton(*k) {
-            // The title bar's coordinates run upward, so moving down is a smaller y.
-            b.setFrameOrigin(NSPoint::new(v[i].0 + dx, v[i].1 - dy));
-        }
-    }
 }
 
 /// The app's name in the macOS menu bar, even when run as a bare binary.
@@ -1771,7 +1759,6 @@ struct App {
     /// Window buttons hidden (hover mode, sidebar away), and whether they are now.
     want_lights_hidden: bool,
     lights_hidden: bool,
-    lights_offset: (f64, f64),
     /// When another list was opened, for the list's fade-in.
     switched_at: Instant,
     shown_list: u64,
@@ -1779,6 +1766,8 @@ struct App {
     art: ArtView,
     /// Editing the selected file's tags.
     meta_edit: Option<MetaEdit>,
+    /// The player bar: what's loaded and its controls' state.
+    player: Player,
     focus_search: bool,
     /// Row shown in the inspector.
     selected: Option<u64>,
@@ -1877,11 +1866,11 @@ impl App {
             side_open: false,
             want_lights_hidden: false,
             lights_hidden: false,
-            lights_offset: (0.0, 0.0),
             switched_at: Instant::now(),
             shown_list: 0,
             art: ArtView::default(),
             meta_edit: None,
+            player: Player::default(),
             focus_search: false,
             selected: None,
             inspector_open: false,
@@ -2478,6 +2467,124 @@ impl App {
     }
 
     /// Settings open in a window of their own that can be moved and resized.
+    fn play(&mut self, path: PathBuf) {
+        self.player.track = Some(path);
+        self.player.playing = true;
+    }
+
+    /// The previous or next track in the open list's current order.
+    fn step_track(&mut self, forward: bool) {
+        let Some(cur) = self.player.track.clone() else { return };
+        let tab = &self.tabs[self.active];
+        let order: Vec<&PathBuf> = tab.view.as_ref().map(|(_, items)| items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| &r.path)).collect()).unwrap_or_default();
+        if order.is_empty() {
+            return;
+        }
+        let next = if self.player.shuffle {
+            let n = order.len();
+            let seed = Instant::now().elapsed().subsec_nanos() as usize ^ now_secs() as usize;
+            order[seed.wrapping_mul(2_654_435_761) % n].clone()
+        } else {
+            match order.iter().position(|p| **p == cur) {
+                Some(i) if forward => order[(i + 1) % order.len()].clone(),
+                Some(i) => order[(i + order.len() - 1) % order.len()].clone(),
+                None => order[0].clone(),
+            }
+        };
+        self.player.track = Some(next);
+    }
+
+    /// The floating player at the bottom of the list, like Apple Music's.
+    fn player_bar(&mut self, ctx: &egui::Context, pal: &theme::Pal, list: egui::Rect) {
+        let Some(path) = self.player.track.clone() else { return };
+        if list == egui::Rect::NOTHING {
+            return;
+        }
+        let row = self.tabs.iter().flat_map(|t| t.rows.iter()).find(|r| r.path == path);
+        let (title, sub, duration) = match row.map(|r| (&r.state, &r.name)) {
+            Some((State::Done(a), _)) => {
+                let sub = [a.artist.as_str(), a.album.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" — ");
+                (a.title.clone(), sub, a.duration)
+            }
+            Some((_, name)) => (name.clone(), String::new(), 0.0),
+            None => (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), String::new(), 0.0),
+        };
+        let cover = (self.art.path.as_ref() == Some(&path)).then(|| self.art.texture.clone()).flatten();
+        const H: f32 = 56.0;
+        let w = (list.width() - 48.0).clamp(420.0, 760.0);
+        let rect = egui::Rect::from_center_size(egui::pos2(list.center().x, list.bottom() - 16.0 - H / 2.0), egui::vec2(w, H));
+        let mut clicked: Option<PIcon> = None;
+        egui::Area::new(egui::Id::unique("player-bar"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.raised)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(H / 2.0)
+                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(120) })
+                    .inner_margin(egui::Margin::symmetric(16, 0))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.set_height(H);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let p = &self.player;
+                            for (icon, on) in [(PIcon::Shuffle, p.shuffle), (PIcon::Prev, false), (if p.playing { PIcon::Pause } else { PIcon::Play }, false), (PIcon::Next, false), (PIcon::Repeat, p.repeat)] {
+                                if player_icon(ui, pal, icon, on).clicked() {
+                                    clicked = Some(icon);
+                                }
+                            }
+                            ui.add_space(14.0);
+                            // Middle: cover, title, artist, and the progress line.
+                            let right_w = 3.0 * 32.0 + 8.0;
+                            let mid_w = (ui.available_width() - right_w).max(120.0);
+                            let (mid, _) = ui.allocate_exact_size(egui::vec2(mid_w, H), egui::Sense::hover());
+                            let art = egui::Rect::from_min_size(egui::pos2(mid.left(), mid.center().y - 18.0), egui::vec2(36.0, 36.0));
+                            match &cover {
+                                Some(t) => {
+                                    egui::Image::new((t.id(), art.size())).corner_radius(5.0).paint_at(ui, art);
+                                }
+                                None => {
+                                    ui.painter().rect_filled(art, 5.0, pal.hover);
+                                }
+                            }
+                            let tx = art.right() + 10.0;
+                            let text_w = mid.right() - tx;
+                            let painter = ui.painter();
+                            let line = |text: &str, font: egui::FontId, color: Color32, y: f32| {
+                                let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(text_w.max(20.0));
+                                let g = painter.layout_job(job);
+                                painter.galley(egui::pos2(tx, y), g, color);
+                            };
+                            line(&title, theme::medium(13.0), pal.text, mid.center().y - 17.0);
+                            line(&sub, egui::FontId::proportional(11.5), pal.muted, mid.center().y - 1.0);
+                            let track = egui::Rect::from_min_size(egui::pos2(tx, mid.center().y + 15.0), egui::vec2(text_w, 2.0));
+                            painter.rect_filled(track, 1.0, pal.hair);
+                            if duration > 0.0 {
+                                painter.text(egui::pos2(mid.right(), mid.center().y - 10.0), egui::Align2::RIGHT_CENTER, fmt_duration(duration), egui::FontId::proportional(11.0), pal.faint);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                for icon in [PIcon::Volume, PIcon::Queue, PIcon::Lyrics] {
+                                    if player_icon(ui, pal, icon, false).clicked() {
+                                        clicked = Some(icon);
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
+        match clicked {
+            Some(PIcon::Play) | Some(PIcon::Pause) => self.player.playing = !self.player.playing,
+            Some(PIcon::Prev) => self.step_track(false),
+            Some(PIcon::Next) => self.step_track(true),
+            Some(PIcon::Shuffle) => self.player.shuffle = !self.player.shuffle,
+            Some(PIcon::Repeat) => self.player.repeat = !self.player.repeat,
+            _ => {}
+        }
+    }
+
     /// The sidebar: everything, folders, playlists and smart lists. It replaces tabs.
     fn sidebar(&mut self, ui: &mut egui::Ui, pal: &theme::Pal) {
         let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -2496,6 +2603,7 @@ impl App {
         let root = ui.max_rect();
         let ctx = ui.ctx().clone();
         let was_open = self.side_open;
+        let since_switch = self.switched_at.elapsed().as_secs_f32();
         let renaming = self.tabs.iter().any(|t| t.rename.is_some());
         let mut body = |ui: &mut egui::Ui| {
                 // The top band is title bar.
@@ -2508,9 +2616,15 @@ impl App {
                     let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
                 }
-                ui.add_space(top);
-                let list_h = ui.available_height() - 34.0;
-                egui::ScrollArea::vertical().id_salt("sidebar-lists").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                if hover_mode {
+                    // The floating card draws its own window buttons.
+                    window_lights(ui, ui.max_rect().min + egui::vec2(6.0, 16.0));
+                    ui.add_space(40.0);
+                } else {
+                    ui.add_space(top);
+                }
+                let list_h = if hover_mode { (root.height() * 0.75 - 110.0).max(160.0) } else { ui.available_height() - 34.0 };
+                egui::ScrollArea::vertical().id_salt("sidebar-lists").max_height(list_h).auto_shrink([false, hover_mode]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let groups: [(Option<&str>, fn(&Kind) -> bool, &str); 4] = [
                         (None, |k| *k == Kind::Library, ""),
@@ -2608,18 +2722,29 @@ impl App {
                         }
                     }
                     if let Some(r) = active_rect {
-                        let top0 = ui.min_rect().top();
-                        let y = ui.ctx().animate_value_with_time(egui::Id::unique("side-pill"), r.top() - top0, 0.18);
-                        let pr = egui::Rect::from_min_size(egui::pos2(r.left(), top0 + y), r.size());
-                        ui.painter().set(pill, egui::Shape::rect_filled(pr, 6.0, pal.selected));
+                        // The highlight fades in on the list just opened.
+                        let a = (since_switch / 0.16).min(1.0);
+                        if a < 1.0 {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.painter().set(pill, egui::Shape::rect_filled(r, 6.0, pal.selected.gamma_multiply(1.0 - (1.0 - a).powi(2))));
                     }
                 });
                 // Bottom row: settings.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
-                    if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
-                        open_settings = true;
-                    }
-                });
+                if hover_mode {
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
+                            open_settings = true;
+                        }
+                    });
+                } else {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                        if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
+                            open_settings = true;
+                        }
+                    });
+                }
         };
         const W: f32 = 214.0;
         if !hover_mode {
@@ -2639,13 +2764,18 @@ impl App {
             const INSET: f32 = 8.0;
             let x = root.left() - W + (W + INSET) * ease;
             let pointer = ctx.pointer_hover_pos();
-            let edge = pointer.is_some_and(|p| p.x <= root.left() + 6.0 && p.y > root.top() + top);
-            let inside = pointer.is_some_and(|p| t > 0.0 && p.x <= x + W + 10.0);
+            // A card sized to its lists, centred on the window's height (its size from the last frame).
+            let area_id = egui::Id::unique("sidebar-overlay");
+            let last = ctx.memory(|m| m.area_rect(area_id));
+            let h = last.map_or(root.height() * 0.6, |r| r.height());
+            let y = (root.center().y - h / 2.0).max(root.top() + INSET);
+            let edge = pointer.is_some_and(|p| p.x <= root.left() + 6.0);
+            let inside = pointer.is_some_and(|p| t > 0.0 && last.is_some_and(|r| r.expand(14.0).contains(p)));
             let busy = egui::Popup::is_any_open(&ctx) || renaming;
             if t > 0.0 {
-                egui::Area::new(egui::Id::unique("sidebar-overlay"))
+                egui::Area::new(area_id)
                     .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(x, root.top() + INSET))
+                    .fixed_pos(egui::pos2(x, y))
                     .show(&ctx, |ui| {
                         // A card floating over the list, like Arc's: inset, rounded, with a soft shadow.
                         ui.multiply_opacity(0.4 + 0.6 * ease);
@@ -2656,9 +2786,7 @@ impl App {
                             .corner_radius(12.0)
                             .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 30, spread: 0, color: Color32::from_black_alpha(140) })
                             .show(ui, |ui| {
-                                let size = egui::vec2(W - 20.0, root.height() - INSET * 2.0 - 6.0);
-                                ui.set_min_size(size);
-                                ui.set_max_size(size);
+                                ui.set_width(W - 20.0);
                                 body(ui)
                             });
                     });
@@ -2669,8 +2797,8 @@ impl App {
                 self.side_open = open;
                 ctx.request_repaint();
             }
-            // The window buttons live in the floating card: shown with it, hidden without it.
-            self.want_lights_hidden = !open && t < 0.05;
+            // The floating card has its own window buttons; the real ones stay out of the way.
+            self.want_lights_hidden = true;
         }
 
         if let Some(i) = select {
@@ -3161,6 +3289,15 @@ impl App {
             .map(|(_, items)| items.iter().filter_map(|it| tab.rows.get(it.idx).map(|r| r.uid)).collect())
             .unwrap_or_default();
         let pos = self.selected.and_then(|uid| order.iter().position(|u| *u == uid));
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+            match (self.selected.and_then(|uid| self.tabs[self.active].rows.iter().find(|r| r.uid == uid)).map(|r| r.path.clone()), &self.player.track) {
+                (Some(sel), Some(cur)) if sel != *cur && !self.player.playing => self.play(sel),
+                (_, Some(_)) => self.player.playing = !self.player.playing,
+                (Some(sel), None) => self.play(sel),
+                _ => {}
+            }
+        }
+        let tab = &mut self.tabs[self.active];
         let (down, up, esc, del, copy) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -4089,28 +4226,22 @@ impl eframe::App for App {
             set_window_buttons_hidden(_frame, self.want_lights_hidden);
             self.lights_hidden = self.want_lights_hidden;
         }
-        #[cfg(target_os = "macos")]
-        {
-            // In the floating card the buttons move in with it, away from the card's edge.
-            // macOS lays the buttons out again now and then (resizes, full screen), so keep them there.
-            let want = if self.settings.sidebar_hover { (8.0, 6.0) } else { (0.0, 0.0) };
-            if want != self.lights_offset || want != (0.0, 0.0) {
-                offset_window_buttons(_frame, want.0, want.1);
-                self.lights_offset = want;
-            }
-        }
+
         if self.tabs[self.active].id != self.shown_list {
             self.shown_list = self.tabs[self.active].id;
             self.switched_at = Instant::now();
         }
         self.sidebar(ui, &pal);
         let mut new_selection: Option<u64> = None;
-        let mut open_inspector = false;
+        let open_inspector = false;
         let mut deselect = false;
         let selected = self.selected;
         // The list sits on a rounded card: beside the sidebar when it's pinned, inset from every
         // edge when the sidebar floats.
         let card_left = if self.settings.sidebar_hover { 8 } else { 0 };
+        let mut list_rect = egui::Rect::NOTHING;
+        let mut play_now: Option<PathBuf> = None;
+        let player_on = self.player.track.is_some();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: card_left, right: 8, top: 8, bottom: 8 }))
             .show(ui, |ui| {
@@ -4133,8 +4264,9 @@ impl eframe::App for App {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 0 }))
+            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: if player_on { 80 } else { 0 } }))
             .show(ui, |ui| {
+            list_rect = ui.max_rect().expand2(egui::vec2(12.0, 0.0));
             // The strip above the list is the title bar: drag moves the window, double-click zooms.
             let band = egui::Rect::from_min_max(ui.max_rect().min - egui::vec2(12.0, 10.0), egui::pos2(ui.max_rect().right() + 12.0, ui.max_rect().top() + 34.0));
             let strip = ui.interact(band, egui::Id::unique("toolbar-drag"), egui::Sense::click_and_drag());
@@ -4760,8 +4892,9 @@ impl eframe::App for App {
                             egui::DragAndDrop::set_payload(&resp.ctx, RowDrag(vec![row.path.clone()], title));
                         }
                         if resp.double_clicked() {
+                            // Double-click plays, as in a music app.
                             new_selection = Some(row.uid);
-                            open_inspector = true;
+                            play_now = Some(row.path.clone());
                         }
                         trow.response().context_menu(|ui| row_menu(ui, row, item, reference, any_errors, &tab_names, &active_kind, settings_ro, &mut action));
                         for c in &clickable {
@@ -4825,6 +4958,10 @@ impl eframe::App for App {
         });
         round_corners(ui, card, 10.0, pal.chrome, pal.hair);
             });
+        if let Some(p) = play_now {
+            self.play(p);
+        }
+        self.player_bar(&ctx, &pal, list_rect);
 
         if let Some(uid) = new_selection {
             // Clicking the selected row again clears the selection.
@@ -4851,6 +4988,11 @@ impl eframe::App for App {
                         }
                         self.edit_command(EditCmd::Save, path);
                     }
+                }
+            }
+            if std::env::var_os("OTODORI_PLAY").is_some() {
+                if let Some(p) = self.selected.and_then(|u| self.tabs[self.active].rows.iter().find(|r| r.uid == u)).map(|r| r.path.clone()) {
+                    self.play(p);
                 }
             }
             if std::env::var_os("OTODORI_REPORT").is_some() && self.report.is_none() {
@@ -4966,13 +5108,14 @@ fn chip(ui: &mut egui::Ui, pal: &theme::Pal, label: &str, active: bool, clear: &
         *clear = true;
         return;
     }
+    // A little air between the button and its menu, and inside the menu.
     egui::Popup::menu(&resp)
+        .gap(6.0)
+        .frame(egui::Frame::menu(ui.style()).inner_margin(egui::Margin::symmetric(12, 10)).corner_radius(10.0))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(220.0);
-            ui.add_space(6.0);
             content(ui);
-            ui.add_space(2.0);
         });
 }
 
@@ -5116,6 +5259,117 @@ fn meta_form(ui: &mut egui::Ui, pal: &theme::Pal, ed: &mut MetaEdit, detected: O
     });
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !saving {
         *cmd = Some(EditCmd::Cancel);
+    }
+}
+
+/// One of the player's buttons, drawn as simple line icons. "on" lights up shuffle and repeat.
+fn player_icon(ui: &mut egui::Ui, pal: &theme::Pal, icon: PIcon, on: bool) -> egui::Response {
+    let big = matches!(icon, PIcon::Play | PIcon::Pause);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(if big { 36.0 } else { 30.0 }, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), 15.0, pal.hover);
+    }
+    let c = if on { theme::accent(pal) } else if resp.hovered() || big { pal.text } else { pal.muted };
+    let s = egui::Stroke::new(1.5, c);
+    let p = ui.painter();
+    let m = rect.center();
+    let v = egui::vec2;
+    let tri = |a: egui::Pos2, b: egui::Pos2, d: egui::Pos2| egui::Shape::convex_polygon(vec![a, b, d], c, egui::Stroke::NONE);
+    match icon {
+        PIcon::Play => {
+            p.add(tri(m + v(-4.5, -7.0), m + v(7.0, 0.0), m + v(-4.5, 7.0)));
+        }
+        PIcon::Pause => {
+            p.rect_filled(egui::Rect::from_center_size(m - v(3.5, 0.0), v(3.5, 13.0)), 1.0, c);
+            p.rect_filled(egui::Rect::from_center_size(m + v(3.5, 0.0), v(3.5, 13.0)), 1.0, c);
+        }
+        PIcon::Prev | PIcon::Next => {
+            let d = if matches!(icon, PIcon::Next) { 1.0 } else { -1.0 };
+            p.add(tri(m + v(-7.0 * d, -5.0), m + v(0.0, 0.0), m + v(-7.0 * d, 5.0)));
+            p.add(tri(m + v(0.0, -5.0), m + v(7.0 * d, 0.0), m + v(0.0, 5.0)));
+        }
+        PIcon::Shuffle => {
+            p.line_segment([m + v(-7.0, -4.0), m + v(7.0, 4.0)], s);
+            p.line_segment([m + v(-7.0, 4.0), m + v(7.0, -4.0)], s);
+            for y in [-4.0, 4.0] {
+                p.line_segment([m + v(7.0, y), m + v(4.0, y)], s);
+                p.line_segment([m + v(7.0, y), m + v(7.0, y - y.signum() * 3.0)], s);
+            }
+        }
+        PIcon::Repeat => {
+            let r = egui::Rect::from_center_size(m, v(14.0, 9.0));
+            p.rect_stroke(r, 3.5, s, egui::StrokeKind::Middle);
+            p.add(tri(r.right_top() + v(-5.0, -3.0), r.right_top() + v(-1.0, 0.0), r.right_top() + v(-5.0, 3.0)));
+        }
+        PIcon::Lyrics => {
+            let r = egui::Rect::from_center_size(m - v(0.0, 1.0), v(14.0, 11.0));
+            p.rect_stroke(r, 3.0, s, egui::StrokeKind::Middle);
+            p.line_segment([r.left_bottom() + v(3.0, 0.0), r.left_bottom() + v(2.0, 3.5)], s);
+            p.circle_filled(r.center() - v(2.5, 0.0), 1.2, c);
+            p.circle_filled(r.center() + v(2.5, 0.0), 1.2, c);
+        }
+        PIcon::Queue => {
+            for y in [-4.0, 0.0, 4.0] {
+                p.circle_filled(m + v(-6.0, y), 1.1, c);
+                p.line_segment([m + v(-3.0, y), m + v(7.0, y)], s);
+            }
+        }
+        PIcon::Volume => {
+            p.add(egui::Shape::convex_polygon(vec![m + v(-7.0, -2.5), m + v(-4.0, -2.5), m + v(0.0, -6.0), m + v(0.0, 6.0), m + v(-4.0, 2.5), m + v(-7.0, 2.5)], c, egui::Stroke::NONE));
+            for (r, a) in [(4.0f32, 0.9f32), (7.0, 0.9)] {
+                let pts: Vec<egui::Pos2> = (0..=8).map(|k| {
+                    let t = -a + 2.0 * a * k as f32 / 8.0;
+                    m + v(1.0 + r * t.cos(), r * t.sin())
+                }).collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
+    }
+    resp
+}
+
+/// Close, minimise and full-screen buttons drawn in the app (the floating sidebar carries its own).
+fn window_lights(ui: &mut egui::Ui, origin: egui::Pos2) {
+    const D: f32 = 12.0;
+    const GAP: f32 = 8.0;
+    let colors = [Color32::from_rgb(255, 95, 87), Color32::from_rgb(254, 188, 46), Color32::from_rgb(40, 200, 64)];
+    let group = egui::Rect::from_min_size(origin, egui::vec2(D * 3.0 + GAP * 2.0, D));
+    let near = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| group.expand(4.0).contains(p));
+    let glyph = Color32::from_black_alpha(150);
+    for (i, c) in colors.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(origin + egui::vec2(i as f32 * (D + GAP), 0.0), egui::vec2(D, D));
+        let resp = ui.interact(r, ui.scope_id().with(("light", i)), egui::Sense::click());
+        let p = ui.painter();
+        p.circle_filled(r.center(), D / 2.0, c);
+        p.circle_stroke(r.center(), D / 2.0, egui::Stroke::new(0.5, Color32::from_black_alpha(40)));
+        if near {
+            let s = egui::Stroke::new(1.2, glyph);
+            let m = r.center();
+            match i {
+                0 => {
+                    p.line_segment([m - egui::vec2(2.6, 2.6), m + egui::vec2(2.6, 2.6)], s);
+                    p.line_segment([m + egui::vec2(-2.6, 2.6), m + egui::vec2(2.6, -2.6)], s);
+                }
+                1 => {
+                    p.line_segment([m - egui::vec2(3.0, 0.0), m + egui::vec2(3.0, 0.0)], s);
+                }
+                _ => {
+                    p.add(egui::Shape::convex_polygon(vec![m + egui::vec2(-3.0, -3.0), m + egui::vec2(1.2, -3.0), m + egui::vec2(-3.0, 1.2)], glyph, egui::Stroke::NONE));
+                    p.add(egui::Shape::convex_polygon(vec![m + egui::vec2(3.0, 3.0), m + egui::vec2(-1.2, 3.0), m + egui::vec2(3.0, -1.2)], glyph, egui::Stroke::NONE));
+                }
+            }
+        }
+        if resp.clicked() {
+            let ctx = ui.ctx();
+            match i {
+                0 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                _ => {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                }
+            }
+        }
     }
 }
 
