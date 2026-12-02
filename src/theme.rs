@@ -191,8 +191,57 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
     let mut medium = vec!["inter-medium".to_string()];
     medium.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
-    fonts.families.insert(FontFamily::Name("medium".into()), medium);
+    fonts.families.insert(FontFamily::Name("medium".into()), medium.clone());
+    // Lyrics: Apple's own faces, bold, as Apple Music and AMLL use them, with Inter Medium behind.
+    let mut lyrics = system_lyric_faces(&mut fonts);
+    lyrics.extend(medium);
+    fonts.families.insert(FontFamily::Name("lyrics".into()), lyrics);
     ctx.set_fonts(fonts);
+}
+
+/// SF Pro at weight 700 and PingFang Semibold (Traditional, then Simplified) on macOS, mapped from
+/// the system's own files rather than copied (PingFang is ~80 MB). Elsewhere: none.
+fn system_lyric_faces(fonts: &mut egui::FontDefinitions) -> Vec<String> {
+    let mut names = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        use egui::FontData;
+        use std::sync::Arc;
+        let map = |p: &std::path::Path| -> Option<egui::epaint::text::Blob> {
+            let f = std::fs::File::open(p).ok()?;
+            // Safety: system font files are read-only and not rewritten while the app runs.
+            let m = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+            Some(Arc::new(m))
+        };
+        if let Some(b) = map(std::path::Path::new("/System/Library/Fonts/SFNS.ttf")) {
+            let mut d = FontData::from_blob(b, 0);
+            d.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 700.0)]);
+            fonts.font_data.insert("sf-bold".into(), Arc::new(d));
+            names.push("sf-bold".to_string());
+        }
+        // PingFang ships as a downloaded font asset whose folder name changes between releases.
+        let pingfang = std::fs::read_dir("/System/Library/AssetsV2")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("Font"))
+            .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
+            .map(|e| e.path().join("AssetData/PingFang.ttc"))
+            .find(|p| p.exists());
+        if let Some(b) = pingfang.as_deref().and_then(map) {
+            // Faces 10 and 11 in PingFang.ttc are TC and SC Semibold.
+            for (name, index) in [("pingfang-tc-semibold", 10), ("pingfang-sc-semibold", 11)] {
+                fonts.font_data.insert(name.into(), Arc::new(FontData::from_blob(b.clone(), index)));
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// The lyrics face (bold system fonts where available).
+pub fn lyrics(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("lyrics".into()))
 }
 
 pub fn medium(size: f32) -> egui::FontId {

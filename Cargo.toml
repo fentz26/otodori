@@ -26,6 +26,7 @@ ureq = { version = "3.5", features = ["json"] }
 
 raw-window-handle = "0.6"
 ebur128 = "0.1.11"
+memmap2 = "0.9"
 lofty = "0.25"
 cpal = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

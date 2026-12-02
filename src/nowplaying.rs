@@ -278,7 +278,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, track: &Track, opts: &Options)
         let style = lyrics::LyricsStyle {
             text: fg,
             dim: if opts.ambient { Color32::from_white_alpha(80) } else { opts.muted.gamma_multiply(0.7) },
-            font: theme::medium(font),
+            font: theme::lyrics(font),
         };
         ui.with_visual_transform(transform, |ui| {
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt("np-lyrics").max_rect(logical));
@@ -352,6 +352,12 @@ fn is_user_input(e: &egui::Event) -> bool {
 // Layout
 // ---------------------------------------------------------------------------------------------
 
+/// AMLL's lyric size, max(5vh, 2.5vw, 12px) of the player, kept to about 18 font-sizes per
+/// column width (AMLL's own proportion), so a narrow column doesn't break every few words.
+fn lyric_size(w: f32, h: f32, column: f32) -> f32 {
+    (h * 0.05).max(w * 0.025).min(column / 18.0).max(12.0).round()
+}
+
 struct Layout {
     /// Lyrics beside narrow controls: small cover and title in a header, controls at the bottom.
     compact: bool,
@@ -371,7 +377,7 @@ impl Layout {
     /// Narrows the chill lyrics column to the widest line so the left-aligned block sits
     /// optically centred.
     fn center_chill_lyrics(&mut self, ui: &egui::Ui, l: &lyrics::Lyrics) {
-        let font = theme::medium(self.chill_font);
+        let font = theme::lyrics(self.chill_font);
         let painter = ui.painter();
         let mut widths: Vec<f32> = l
             .lines
@@ -395,12 +401,14 @@ impl Layout {
         let below = COVER_GAP + INFO_H + INFO_GAP + CTRL_H;
 
         // Chill: lyrics in a wide centred column, or a large drifting cover.
-        let cw = (w * 0.72).min(1000.0);
+        let cw = (w * 0.72).min(1400.0);
         let chill_lyrics = Rect::from_min_max(
             Pos2::new(rect.center().x - cw * 0.5, rect.top() + h * 0.16),
             Pos2::new(rect.center().x + cw * 0.5, rect.bottom() - h * 0.08),
         );
-        let chill_font = (w * 0.036).clamp(30.0, 58.0).round();
+        // AMLL's lyric size: max(5vh, 2.5vw, 12px) of the player.
+        let amll = (h * 0.05).max(w * 0.025).max(12.0).round();
+        let chill_font = (w * 0.036).clamp(30.0, 58.0).max(amll * 1.15).round();
         let cs = (h * 0.56).min(w * 0.5).clamp(80.0, 640.0);
         let chill_cover = Rect::from_center_size(rect.center() - Vec2::new(0.0, h * 0.06), Vec2::splat(cs));
 
@@ -431,7 +439,8 @@ impl Layout {
         }
         if w >= 820.0 {
             let left_w = w * 0.46;
-            let (cover, info, ctrl) = column(rect.left() + left_w * 0.5 + w * 0.02, left_w - 48.0, (left_w * 0.7).min(520.0));
+            // The cover grows with the window, as the lyrics do.
+            let (cover, info, ctrl) = column(rect.left() + left_w * 0.5 + w * 0.02, left_w - 48.0, (left_w * 0.7).min(h * 0.5).max(520.0f32.min(left_w * 0.7)));
             let lyrics = Rect::from_min_max(
                 Pos2::new(rect.left() + w * 0.5, rect.top() + 40.0),
                 Pos2::new(rect.right() - (w * 0.06).max(40.0), rect.bottom() - 24.0),
@@ -442,7 +451,7 @@ impl Layout {
                 info,
                 ctrl,
                 lyrics,
-                lyrics_font: (w * 0.024).clamp(26.0, 40.0).round(),
+                lyrics_font: lyric_size(w, h, lyrics.width()),
                 chill_lyrics,
                 chill_font,
                 chill_cover,
@@ -467,7 +476,7 @@ impl Layout {
             info,
             ctrl,
             lyrics,
-            lyrics_font: (w * 0.045).clamp(20.0, 30.0).round(),
+            lyrics_font: lyric_size(w, h, lyrics.width()),
             chill_lyrics,
             chill_font,
             chill_cover,
