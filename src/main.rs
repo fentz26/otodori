@@ -893,6 +893,12 @@ struct Settings {
     install_id: String,
     /// Play Apple Music motion artwork when an album folder has it.
     motion_art: bool,
+    /// The sidebar slides in over the list on hover instead of staying open.
+    sidebar_hover: bool,
+    side_folders: bool,
+    side_playlists: bool,
+    side_smart: bool,
+    side_counts: bool,
     /// When reports were last sent (Unix seconds), to keep it to a few an hour.
     report_times: Vec<u64>,
     auto_check_updates: bool,
@@ -921,6 +927,11 @@ impl Default for Settings {
             advanced: false,
             install_id: String::new(),
             motion_art: true,
+            sidebar_hover: false,
+            side_folders: true,
+            side_playlists: true,
+            side_smart: true,
+            side_counts: true,
             report_times: Vec::new(),
             auto_check_updates: true,
             auto_install_updates: true,
@@ -1721,6 +1732,11 @@ struct App {
     notice: Arc<Mutex<Option<(&'static str, Instant)>>>,
     /// When the open Library or smart list last gathered its rows.
     union_at: Instant,
+    /// Hover mode: the sidebar is slid in.
+    side_open: bool,
+    /// When another list was opened, for the list's fade-in.
+    switched_at: Instant,
+    shown_list: u64,
     /// Cover art for the selected track.
     art: ArtView,
     /// Editing the selected file's tags.
@@ -1820,6 +1836,9 @@ impl App {
             report_rx: None,
             notice: Arc::new(Mutex::new(None)),
             union_at: Instant::now(),
+            side_open: false,
+            switched_at: Instant::now(),
+            shown_list: 0,
             art: ArtView::default(),
             meta_edit: None,
             focus_search: false,
@@ -2430,12 +2449,14 @@ impl App {
         let mut dropped: Option<(usize, Vec<PathBuf>)> = None;
         let (mut new_playlist, mut new_smart, mut add_folder, mut open_settings) = (false, false, false, false);
         let active = self.active;
-        egui::Panel::left("sidebar")
-            .show_separator_line(false)
-            .resizable(false)
-            .exact_size(214.0)
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
-            .show(ui, |ui| {
+        let hover_mode = self.settings.sidebar_hover;
+        let shown = [true, self.settings.side_folders, self.settings.side_playlists, self.settings.side_smart];
+        let counts = self.settings.side_counts;
+        let root = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let was_open = self.side_open;
+        let renaming = self.tabs.iter().any(|t| t.rename.is_some());
+        let mut body = |ui: &mut egui::Ui| {
                 // The top band is title bar.
                 let band = egui::Rect::from_min_size(ui.max_rect().min - egui::vec2(10.0, 0.0), egui::vec2(214.0, top));
                 let strip = ui.interact(band, egui::Id::unique("sidebar-drag"), egui::Sense::click_and_drag());
@@ -2456,7 +2477,13 @@ impl App {
                         (Some("Playlists"), |k| *k == Kind::Playlist, "New playlist"),
                         (Some("Smart lists"), |k| *k == Kind::Smart, "New smart list from the current filters"),
                     ];
+                    // The highlight behind the open list is drawn here and glides between lists.
+                    let pill = ui.painter().add(egui::Shape::Noop);
+                    let mut active_rect: Option<egui::Rect> = None;
                     for (gi, (title, belongs, plus_tip)) in groups.into_iter().enumerate() {
+                        if !shown[gi] {
+                            continue;
+                        }
                         if let Some(title) = title {
                             if side_section(ui, pal, tr(title), tr(plus_tip)) {
                                 match gi {
@@ -2481,7 +2508,10 @@ impl App {
                         for i in members {
                             let tab = &mut self.tabs[i];
                             let takes_drops = tab.kind == Kind::Playlist;
-                            let resp = side_item(ui, pal, tab, i == active, takes_drops);
+                            let resp = side_item(ui, pal, tab, i == active, takes_drops, counts);
+                            if i == active {
+                                active_rect = Some(resp.rect);
+                            }
                             if resp.clicked() {
                                 select = Some(i);
                             }
@@ -2536,6 +2566,12 @@ impl App {
                             });
                         }
                     }
+                    if let Some(r) = active_rect {
+                        let top0 = ui.min_rect().top();
+                        let y = ui.ctx().animate_value_with_time(egui::Id::unique("side-pill"), r.top() - top0, 0.18);
+                        let pr = egui::Rect::from_min_size(egui::pos2(r.left(), top0 + y), r.size());
+                        ui.painter().set(pill, egui::Shape::rect_filled(pr, 6.0, pal.selected));
+                    }
                 });
                 // Bottom row: settings.
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
@@ -2543,7 +2579,51 @@ impl App {
                         open_settings = true;
                     }
                 });
-            });
+        };
+        const W: f32 = 214.0;
+        if !hover_mode {
+            egui::Panel::left("sidebar")
+                .show_separator_line(false)
+                .resizable(false)
+                .exact_size(W)
+                .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
+                .show(ui, |ui| body(ui));
+            self.side_open = false;
+        } else {
+            // Hover mode: the sidebar slides in over the list when the pointer reaches the left edge,
+            // and slides away once it leaves (not while a menu or a rename is open).
+            let t = ctx.animate_bool_with_time(egui::Id::unique("side-overlay"), was_open, 0.16);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let x = root.left() - W + W * ease;
+            let pointer = ctx.pointer_hover_pos();
+            let edge = pointer.is_some_and(|p| p.x <= root.left() + 6.0 && p.y > root.top() + top);
+            let inside = pointer.is_some_and(|p| t > 0.0 && p.x <= x + W + 10.0);
+            let busy = egui::Popup::is_any_open(&ctx) || renaming;
+            if t > 0.0 {
+                egui::Area::new(egui::Id::unique("sidebar-overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(x, root.top()))
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(pal.chrome)
+                            .inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 })
+                            .corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 })
+                            .shadow(egui::epaint::Shadow { offset: [8, 0], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+                            .show(ui, |ui| {
+                                let size = egui::vec2(W - 20.0, root.height() - 6.0);
+                                ui.set_min_size(size);
+                                ui.set_max_size(size);
+                                body(ui)
+                            });
+                    });
+            }
+            let pinned_for_test = std::env::var_os("OTODORI_SIDE_OPEN").is_some();
+            let open = edge || pinned_for_test || (was_open && (inside || busy));
+            if open != self.side_open {
+                self.side_open = open;
+                ctx.request_repaint();
+            }
+        }
 
         if let Some(i) = select {
             if self.active != i {
@@ -2679,7 +2759,7 @@ impl App {
         let mut restart_now = false;
         let mut clear_cache = false;
         let mut reset_columns = false;
-        const SECTIONS: [&str; 6] = ["General", "Appearance", "Analysis", "Library", "Updates", "About"];
+        const SECTIONS: [&str; 7] = ["General", "Appearance", "Sidebar", "Analysis", "Library", "Updates", "About"];
         let top = if cfg!(target_os = "macos") { 44 } else { 18 };
         let mut copy_diag = false;
         let mut report = false;
@@ -2693,7 +2773,7 @@ impl App {
                 // The name row always takes the same room, so the list never moves; on About,
                 // where the page shows the logo itself, it's left empty (never two logos at once).
                 let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
-                if self.settings_section != 5 {
+                if self.settings_section != 6 {
                     let x = row.left() + 6.0;
                     if let Some(mark) = &self.mark {
                         egui::Image::new((mark.id(), egui::vec2(18.0, 18.0)))
@@ -2739,7 +2819,7 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     // A cap, never wider than the space there is.
                     ui.set_max_width(content_w);
-                    if section == 5 {
+                    if section == 6 {
                         // About: the mark and name, the version, and what to do when something's wrong.
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
@@ -2829,6 +2909,27 @@ impl App {
                             });
                         }
                         2 => {
+                            setting_row(ui, &pal, tr("Sidebar"), tr("Keep it open, or slide it in when the pointer reaches the window's left edge"), |ui| {
+                                segmented(ui, &pal, &mut s.sidebar_hover, &[(false, tr("Always shown")), (true, tr("Show on hover"))]);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Folders"), tr("Music folders you added"), |ui| {
+                                switch(ui, &pal, &mut s.side_folders);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Playlists"), tr("Lists you put tracks in"), |ui| {
+                                switch(ui, &pal, &mut s.side_playlists);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Smart lists"), tr("Lists that follow saved filters"), |ui| {
+                                switch(ui, &pal, &mut s.side_smart);
+                            });
+                            rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Track counts"), tr("The number beside each list"), |ui| {
+                                switch(ui, &pal, &mut s.side_counts);
+                            });
+                        }
+                        3 => {
                             setting_row(ui, &pal, tr("Key names"), tr("How keys are spelled"), |ui| {
                                 segmented(ui, &pal, &mut s.spelling, &[(Spelling::Mixed, tr("Standard")), (Spelling::Sharps, tr("Sharps")), (Spelling::Flats, tr("Flats"))]);
                             });
@@ -2856,7 +2957,7 @@ impl App {
                                 }));
                             });
                         }
-                        3 => {
+                        4 => {
                             setting_row(ui, &pal, tr("Cache"), &trf("{n} tracks", &[("n", &group_thousands(cache_n))]), |ui| {
                                 if ui.button(tr("Clear")).clicked() {
                                     clear_cache = true;
@@ -3088,12 +3189,12 @@ impl App {
             Cmd::About => {
                 self.show_settings = true;
                 self.settings_shown = false;
-                self.settings_section = 5;
+                self.settings_section = 6;
             }
             Cmd::CheckUpdates => {
                 self.show_settings = true;
                 self.settings_shown = false;
-                self.settings_section = 4;
+                self.settings_section = 5;
                 self.check_updates();
             }
             Cmd::ToggleDetails => self.inspector_open = !self.inspector_open,
@@ -3304,6 +3405,9 @@ impl App {
                             crash_dismiss = true;
                         }
                         ui.add_space(12.0);
+                    }
+                    if let Some(mark) = &self.mark {
+                        ui.add(egui::Image::new((mark.id(), egui::vec2(12.0, 12.0))).tint(pal.muted));
                     }
                     ui.label(RichText::new(APP_NAME).size(11.5).color(pal.muted));
                     let bar = || RichText::new("|").size(11.5).color(pal.faint);
@@ -3932,6 +4036,10 @@ impl eframe::App for App {
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
         self.refresh_union();
         self.poll_meta_save();
+        if self.tabs[self.active].id != self.shown_list {
+            self.shown_list = self.tabs[self.active].id;
+            self.switched_at = Instant::now();
+        }
         self.sidebar(ui, &pal);
         self.status_bar(ui, &pal);
         if self.inspector_open && self.selected.is_some() {
@@ -3967,6 +4075,14 @@ impl eframe::App for App {
                 let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
             }
+            // Another list just opened: it fades in.
+            let fade = (self.switched_at.elapsed().as_secs_f32() / 0.18).min(1.0);
+            if fade < 1.0 {
+                ui.multiply_opacity(0.35 + 0.65 * (1.0 - (1.0 - fade).powi(2)));
+                ui.ctx().request_repaint();
+            }
+            let hover_mode = self.settings.sidebar_hover;
+            let mac_lights = cfg!(target_os = "macos") && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
             let active = self.active;
             let active_kind = self.tabs[active].kind.clone();
             // Playlists a track can be added to.
@@ -4041,6 +4157,14 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // Line the search box up with the table's text, not the row edge.
                 ui.add_space(CELL_PAD - 6.0);
+                // In hover mode the window buttons sit over the list's corner: leave them room.
+                if hover_mode && mac_lights {
+                    ui.add_space(64.0);
+                }
+                if side_toggle(ui, &pal, !hover_mode).on_hover_text(if hover_mode { tr("Keep the sidebar open") } else { tr("Hide the sidebar") }).clicked() {
+                    settings.sidebar_hover = !settings.sidebar_hover;
+                }
+                ui.add_space(2.0);
                 // The search box gives up width before the filters start to crowd.
                 let filtering = tab.bpm_lo > 0.0 || tab.bpm_hi > 0.0 || tab.key_pick.is_some() || tab.star_only || tab.min_rating > 0 || !tab.tag_filter.is_empty() || tab.speed != 0.0 || !tab.search.is_empty();
                 let search_w = (ui.available_width() - if filtering { 700.0 } else { 560.0 }).clamp(120.0, 260.0);
@@ -4928,6 +5052,24 @@ fn meta_form(ui: &mut egui::Ui, pal: &theme::Pal, ed: &mut MetaEdit, detected: O
     }
 }
 
+/// The sidebar button in the top bar: a window outline with its left column filled when the sidebar stays open.
+fn side_toggle(ui: &mut egui::Ui, pal: &theme::Pal, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 3.0)), 6.0, pal.hover);
+    }
+    let c = if resp.hovered() { pal.text } else { pal.muted };
+    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 12.0));
+    let p = ui.painter();
+    p.rect_stroke(r, 2.5, egui::Stroke::new(1.2, c), egui::StrokeKind::Inside);
+    let split = r.left() + 5.5;
+    p.vline(split, r.y_range(), egui::Stroke::new(1.2, c));
+    if on {
+        p.rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(split, r.bottom())), 1.5, c.gamma_multiply(0.6));
+    }
+    resp
+}
+
 /// A small heading in the sidebar with a + on the right. True when + is clicked.
 fn side_section(ui: &mut egui::Ui, pal: &theme::Pal, title: &str, plus_tip: &str) -> bool {
     ui.add_space(16.0);
@@ -4947,13 +5089,14 @@ fn side_section(ui: &mut egui::Ui, pal: &theme::Pal, title: &str, plus_tip: &str
 }
 
 /// One list in the sidebar: name, count, renaming in place, and a drop highlight for playlists.
-fn side_item(ui: &mut egui::Ui, pal: &theme::Pal, tab: &mut Tab, active: bool, takes_drops: bool) -> egui::Response {
+fn side_item(ui: &mut egui::Ui, pal: &theme::Pal, tab: &mut Tab, active: bool, takes_drops: bool, counts: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
     let drop_hover = takes_drops && resp.dnd_hover_payload::<RowDrag>().is_some();
     let p = ui.painter();
-    if active || drop_hover {
+    // The open list's highlight is drawn by the sidebar so it can glide between items.
+    if drop_hover {
         p.rect_filled(rect, 6.0, pal.selected);
-    } else if resp.hovered() {
+    } else if resp.hovered() && !active {
         p.rect_filled(rect, 6.0, pal.hover);
     }
     if drop_hover {
@@ -4984,7 +5127,7 @@ fn side_item(ui: &mut egui::Ui, pal: &theme::Pal, tab: &mut Tab, active: bool, t
         return resp;
     }
     let count = if tab.kind == Kind::Smart { tab.shown.0 } else { tab.rows.len() };
-    let count_text = if count > 0 || !tab.kind.is_union() { compact_count(count) } else { String::new() };
+    let count_text = if counts && (count > 0 || !tab.kind.is_union()) { compact_count(count) } else { String::new() };
     let count_w = if count_text.is_empty() { 0.0 } else {
         let g = p.layout_no_wrap(count_text.clone(), egui::FontId::proportional(11.5), pal.faint);
         let w = g.size().x;

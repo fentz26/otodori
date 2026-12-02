@@ -83,6 +83,17 @@ fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
 
 /// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
 const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Sidebar", ["사이드바", "侧边栏", "側邊欄", "サイドバー"]),
+    ("Keep it open, or slide it in when the pointer reaches the window's left edge", ["항상 열어 두거나, 포인터가 창 왼쪽 가장자리에 닿으면 밀어서 표시", "保持打开，或在指针移到窗口左边缘时滑出", "保持開啟，或在指標移到視窗左邊緣時滑出", "常に表示するか、ポインタがウインドウの左端に来たときにスライド表示"]),
+    ("Always shown", ["항상 표시", "始终显示", "永遠顯示", "常に表示"]),
+    ("Show on hover", ["가리키면 표시", "悬停时显示", "懸停時顯示", "ホバーで表示"]),
+    ("Music folders you added", ["추가한 음악 폴더", "你添加的音乐文件夹", "你加入的音樂資料夾", "追加した音楽フォルダ"]),
+    ("Lists you put tracks in", ["트랙을 넣은 목록", "你放入曲目的列表", "你放入曲目的清單", "曲を入れたリスト"]),
+    ("Lists that follow saved filters", ["저장된 필터를 따르는 목록", "按保存的筛选生成的列表", "依儲存的篩選產生的清單", "保存したフィルターに従うリスト"]),
+    ("Track counts", ["트랙 수", "曲目数", "曲目數", "曲数"]),
+    ("The number beside each list", ["각 목록 옆의 숫자", "每个列表旁的数字", "每個清單旁的數字", "各リストの横の数"]),
+    ("Keep the sidebar open", ["사이드바 계속 열기", "保持侧边栏打开", "保持側邊欄開啟", "サイドバーを開いたままにする"]),
+    ("Hide the sidebar", ["사이드바 숨기기", "隐藏侧边栏", "隱藏側邊欄", "サイドバーを隠す"]),
     ("New playlist", ["새 플레이리스트", "新建播放列表", "新增播放清單", "新規プレイリスト"]),
     ("All tracks", ["모든 트랙", "全部曲目", "所有曲目", "すべての曲"]),
     ("Added files", ["추가한 파일", "添加的文件", "加入的檔案", "追加したファイル"]),
