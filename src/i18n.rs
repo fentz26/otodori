@@ -83,6 +83,17 @@ fn table() -> &'static HashMap<&'static str, [&'static str; 4]> {
 
 /// English → [Korean, Simplified Chinese, Traditional Chinese, Japanese].
 const STRINGS: &[(&str, [&str; 4])] = &[
+    ("Every track from your folders and playlists", ["폴더와 플레이리스트의 모든 트랙", "来自文件夹和播放列表的所有曲目", "來自資料夾和播放清單的所有曲目", "フォルダとプレイリストのすべての曲"]),
+    ("Group versions of a song", ["곡의 여러 버전 묶기", "合并同一首歌的不同版本", "合併同一首歌的不同版本", "同じ曲のバージョンをまとめる"]),
+    ("Atmos, lossless and MP3 files of one song show as one row; every version is in the details", ["한 곡의 Atmos, 무손실, MP3 파일이 한 줄로 표시되며 모든 버전은 세부 정보에 있습니다", "同一首歌的 Atmos、无损和 MP3 文件显示为一行，所有版本在详情中", "同一首歌的 Atmos、無損和 MP3 檔案顯示為一列，所有版本在詳細資訊中", "1曲の Atmos・ロスレス・MP3 を1行で表示し、すべてのバージョンは詳細に表示"]),
+    ("Look inside subfolders", ["하위 폴더 포함", "包含子文件夹", "包含子資料夾", "サブフォルダも読み込む"]),
+    ("When you add a folder", ["폴더를 추가할 때", "添加文件夹时", "加入資料夾時", "フォルダを追加するとき"]),
+    ("Skip videos without sound", ["소리 없는 동영상 건너뛰기", "跳过无声视频", "略過無聲影片", "音声のない動画をスキップ"]),
+    ("Like Apple Music's animated artwork", ["Apple Music의 애니메이션 아트워크 등", "例如 Apple Music 的动态封面", "例如 Apple Music 的動態封面", "Apple Music のアニメーションアートワークなど"]),
+    ("Skip music videos", ["뮤직비디오 건너뛰기", "跳过音乐视频", "略過音樂影片", "ミュージックビデオをスキップ"]),
+    ("Video files that also have sound", ["소리가 있는 동영상 파일", "带声音的视频文件", "帶聲音的影片檔案", "音声付きの動画ファイル"]),
+    ("Versions", ["버전", "版本", "版本", "バージョン"]),
+    ("{n} versions of this song", ["이 곡의 버전 {n}개", "此歌曲的 {n} 个版本", "此歌曲的 {n} 個版本", "この曲の {n} バージョン"]),
     ("Sidebar", ["사이드바", "侧边栏", "側邊欄", "サイドバー"]),
     ("Keep it open, or slide it in when the pointer reaches the window's left edge", ["항상 열어 두거나, 포인터가 창 왼쪽 가장자리에 닿으면 밀어서 표시", "保持打开，或在指针移到窗口左边缘时滑出", "保持開啟，或在指標移到視窗左邊緣時滑出", "常に表示するか、ポインタがウインドウの左端に来たときにスライド表示"]),
     ("Always shown", ["항상 표시", "始终显示", "永遠顯示", "常に表示"]),

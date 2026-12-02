@@ -116,11 +116,20 @@ fn style(s: &mut Style, p: &Pal) {
     .into();
     // Scroll bars stay out of sight until the pointer reaches them.
     let mut sc = egui::style::ScrollStyle::floating();
+    // A thin, soft handle: hairline at rest while scrolling, a little wider and brighter under the pointer.
     sc.dormant_background_opacity = 0.0;
     sc.dormant_handle_opacity = 0.0;
     sc.active_background_opacity = 0.0;
-    sc.active_handle_opacity = 0.0;
-    sc.floating_width = 6.0;
+    sc.interact_background_opacity = 0.0;
+    sc.active_handle_opacity = 0.25;
+    sc.interact_handle_opacity = 0.45;
+    sc.foreground_color = true;
+    sc.bar_width = 6.0;
+    sc.floating_width = 3.0;
+    sc.floating_allocated_width = 0.0;
+    sc.handle_min_length = 24.0;
+    sc.bar_inner_margin = 3.0;
+    sc.bar_outer_margin = 2.0;
     s.spacing.scroll = sc;
 
     let v = &mut s.visuals;

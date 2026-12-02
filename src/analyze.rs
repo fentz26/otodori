@@ -319,6 +319,35 @@ fn push_tags(out: &mut Vec<String>, s: &str) {
     }
 }
 
+/// What's inside an MP4/MOV-style container, so artwork videos aren't imported as songs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MediaKind {
+    Audio,
+    /// Video with no sound (e.g. Apple Music motion artwork).
+    SilentVideo,
+    /// Video with sound (a music video).
+    MusicVideo,
+    Unknown,
+}
+
+pub fn media_kind(path: &Path) -> MediaKind {
+    let Ok(src) = std::fs::File::open(path) else { return MediaKind::Unknown };
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let Ok(format) = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()) else {
+        return MediaKind::Unknown;
+    };
+    match (format.default_track(TrackType::Audio).is_some(), format.default_track(TrackType::Video).is_some()) {
+        (false, true) => MediaKind::SilentVideo,
+        (true, true) => MediaKind::MusicVideo,
+        (true, false) => MediaKind::Audio,
+        (false, false) => MediaKind::Unknown,
+    }
+}
+
 /// A fingerprint of a file's audio (codec, rate and the first packets), to check a tag edit
 /// left the sound untouched. None when Symphonia can't read the file.
 pub fn audio_sig(path: &Path) -> Option<String> {
