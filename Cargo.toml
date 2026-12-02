@@ -34,7 +34,7 @@ rfd = "0.18.0"
 muda = "0.22.0"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSWindow", "NSButton", "NSControl", "NSResponder", "NSApplication"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSProcessInfo"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSProcessInfo", "NSGeometry"] }
 
 [profile.dev]
 opt-level = 2

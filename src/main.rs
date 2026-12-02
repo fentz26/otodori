@@ -429,6 +429,40 @@ fn install_crash_log() {
     }));
 }
 
+/// Moves the window buttons by (dx, dy) points from where macOS puts them (0, 0 = back home),
+/// so they can sit inside the floating sidebar card.
+#[cfg(target_os = "macos")]
+fn offset_window_buttons(frame: &eframe::Frame, dx: f64, dy: f64) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use objc2_foundation::NSPoint;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    static HOME: std::sync::Mutex<Option<[(f64, f64); 3]>> = std::sync::Mutex::new(None);
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let Some(window) = view.window() else { return };
+    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
+    let mut home = HOME.lock().unwrap_or_else(|e| e.into_inner());
+    if home.is_none() {
+        let mut v = [(0.0, 0.0); 3];
+        for (i, k) in kinds.iter().enumerate() {
+            if let Some(b) = window.standardWindowButton(*k) {
+                let f = b.frame();
+                v[i] = (f.origin.x, f.origin.y);
+            }
+        }
+        *home = Some(v);
+    }
+    let Some(v) = *home else { return };
+    for (i, k) in kinds.iter().enumerate() {
+        if let Some(b) = window.standardWindowButton(*k) {
+            // The title bar's coordinates run upward, so moving down is a smaller y.
+            b.setFrameOrigin(NSPoint::new(v[i].0 + dx, v[i].1 - dy));
+        }
+    }
+}
+
 /// The app's name in the macOS menu bar, even when run as a bare binary.
 #[cfg(target_os = "macos")]
 fn set_process_name() {
@@ -1734,6 +1768,10 @@ struct App {
     union_at: Instant,
     /// Hover mode: the sidebar is slid in.
     side_open: bool,
+    /// Window buttons hidden (hover mode, sidebar away), and whether they are now.
+    want_lights_hidden: bool,
+    lights_hidden: bool,
+    lights_offset: (f64, f64),
     /// When another list was opened, for the list's fade-in.
     switched_at: Instant,
     shown_list: u64,
@@ -1837,6 +1875,9 @@ impl App {
             notice: Arc::new(Mutex::new(None)),
             union_at: Instant::now(),
             side_open: false,
+            want_lights_hidden: false,
+            lights_hidden: false,
+            lights_offset: (0.0, 0.0),
             switched_at: Instant::now(),
             shown_list: 0,
             art: ArtView::default(),
@@ -2589,12 +2630,14 @@ impl App {
                 .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
                 .show(ui, |ui| body(ui));
             self.side_open = false;
+            self.want_lights_hidden = false;
         } else {
             // Hover mode: the sidebar slides in over the list when the pointer reaches the left edge,
             // and slides away once it leaves (not while a menu or a rename is open).
             let t = ctx.animate_bool_with_time(egui::Id::unique("side-overlay"), was_open, 0.16);
             let ease = 1.0 - (1.0 - t).powi(3);
-            let x = root.left() - W + W * ease;
+            const INSET: f32 = 8.0;
+            let x = root.left() - W + (W + INSET) * ease;
             let pointer = ctx.pointer_hover_pos();
             let edge = pointer.is_some_and(|p| p.x <= root.left() + 6.0 && p.y > root.top() + top);
             let inside = pointer.is_some_and(|p| t > 0.0 && p.x <= x + W + 10.0);
@@ -2602,15 +2645,18 @@ impl App {
             if t > 0.0 {
                 egui::Area::new(egui::Id::unique("sidebar-overlay"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(x, root.top()))
+                    .fixed_pos(egui::pos2(x, root.top() + INSET))
                     .show(&ctx, |ui| {
+                        // A card floating over the list, like Arc's: inset, rounded, with a soft shadow.
+                        ui.multiply_opacity(0.4 + 0.6 * ease);
                         egui::Frame::new()
                             .fill(pal.chrome)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
                             .inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 })
-                            .corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 })
-                            .shadow(egui::epaint::Shadow { offset: [8, 0], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+                            .corner_radius(12.0)
+                            .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 30, spread: 0, color: Color32::from_black_alpha(140) })
                             .show(ui, |ui| {
-                                let size = egui::vec2(W - 20.0, root.height() - 6.0);
+                                let size = egui::vec2(W - 20.0, root.height() - INSET * 2.0 - 6.0);
                                 ui.set_min_size(size);
                                 ui.set_max_size(size);
                                 body(ui)
@@ -2623,6 +2669,8 @@ impl App {
                 self.side_open = open;
                 ctx.request_repaint();
             }
+            // The window buttons live in the floating card: shown with it, hidden without it.
+            self.want_lights_hidden = !open && t < 0.05;
         }
 
         if let Some(i) = select {
@@ -4036,11 +4084,37 @@ impl eframe::App for App {
         let pal = theme::pal(ctx.theme() == egui::Theme::Dark);
         self.refresh_union();
         self.poll_meta_save();
+        #[cfg(target_os = "macos")]
+        if self.want_lights_hidden != self.lights_hidden {
+            set_window_buttons_hidden(_frame, self.want_lights_hidden);
+            self.lights_hidden = self.want_lights_hidden;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // In the floating card the buttons move in with it, away from the card's edge.
+            // macOS lays the buttons out again now and then (resizes, full screen), so keep them there.
+            let want = if self.settings.sidebar_hover { (8.0, 6.0) } else { (0.0, 0.0) };
+            if want != self.lights_offset || want != (0.0, 0.0) {
+                offset_window_buttons(_frame, want.0, want.1);
+                self.lights_offset = want;
+            }
+        }
         if self.tabs[self.active].id != self.shown_list {
             self.shown_list = self.tabs[self.active].id;
             self.switched_at = Instant::now();
         }
         self.sidebar(ui, &pal);
+        let mut new_selection: Option<u64> = None;
+        let mut open_inspector = false;
+        let mut deselect = false;
+        let selected = self.selected;
+        // The list sits on a rounded card: beside the sidebar when it's pinned, inset from every
+        // edge when the sidebar floats.
+        let card_left = if self.settings.sidebar_hover { 8 } else { 0 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: card_left, right: 8, top: 8, bottom: 8 }))
+            .show(ui, |ui| {
+        let card = ui.max_rect();
         self.status_bar(ui, &pal);
         if self.inspector_open && self.selected.is_some() {
             self.inspector(ui, &pal, &mut action);
@@ -4058,10 +4132,6 @@ impl eframe::App for App {
             painter.galley(r.min + egui::vec2(10.0, 5.0), g, pal.text);
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        let mut new_selection: Option<u64> = None;
-        let mut open_inspector = false;
-        let mut deselect = false;
-        let selected = self.selected;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 0 }))
             .show(ui, |ui| {
@@ -4082,7 +4152,6 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
             let hover_mode = self.settings.sidebar_hover;
-            let mac_lights = cfg!(target_os = "macos") && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
             let active = self.active;
             let active_kind = self.tabs[active].kind.clone();
             // Playlists a track can be added to.
@@ -4157,10 +4226,6 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // Line the search box up with the table's text, not the row edge.
                 ui.add_space(CELL_PAD - 6.0);
-                // In hover mode the window buttons sit over the list's corner: leave them room.
-                if hover_mode && mac_lights {
-                    ui.add_space(64.0);
-                }
                 if side_toggle(ui, &pal, !hover_mode).on_hover_text(if hover_mode { tr("Keep the sidebar open") } else { tr("Hide the sidebar") }).clicked() {
                     settings.sidebar_hover = !settings.sidebar_hover;
                 }
@@ -4758,6 +4823,8 @@ impl eframe::App for App {
                 }
             }
         });
+        round_corners(ui, card, 10.0, pal.chrome, pal.hair);
+            });
 
         if let Some(uid) = new_selection {
             // Clicking the selected row again clears the selection.
@@ -5050,6 +5117,34 @@ fn meta_form(ui: &mut egui::Ui, pal: &theme::Pal, ed: &mut MetaEdit, detected: O
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !saving {
         *cmd = Some(EditCmd::Cancel);
     }
+}
+
+/// Rounds a rectangle's corners by painting the background over them, then outlines it.
+fn round_corners(ui: &egui::Ui, r: egui::Rect, rad: f32, bg: Color32, line: Color32) {
+    use std::f32::consts::{PI, TAU};
+    let p = ui.painter();
+    for (c, d) in [(r.left_top(), egui::vec2(1.0, 1.0)), (r.right_top(), egui::vec2(-1.0, 1.0)), (r.left_bottom(), egui::vec2(1.0, -1.0)), (r.right_bottom(), egui::vec2(-1.0, -1.0))] {
+        let center = c + d * rad;
+        let a0 = 0.0f32.atan2(-d.x);
+        let mut a1 = (-d.y).atan2(0.0);
+        if a1 - a0 > PI {
+            a1 -= TAU;
+        } else if a0 - a1 > PI {
+            a1 += TAU;
+        }
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(c, bg);
+        const N: u32 = 12;
+        for k in 0..=N {
+            let a = a0 + (a1 - a0) * k as f32 / N as f32;
+            mesh.colored_vertex(center + egui::vec2(a.cos(), a.sin()) * rad, bg);
+        }
+        for k in 1..=N {
+            mesh.add_triangle(0, k, k + 1);
+        }
+        p.add(egui::Shape::mesh(mesh));
+    }
+    p.rect_stroke(r, rad, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
 }
 
 /// The sidebar button in the top bar: a window outline with its left column filled when the sidebar stays open.
