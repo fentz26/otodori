@@ -5139,7 +5139,7 @@ impl eframe::App for App {
             }
             if let Some((speakers, levels, title)) = &room_data {
                 list_rect = ui.max_rect().expand2(egui::vec2(12.0, 0.0));
-                let style = room::Style { line: pal.border, dot: pal.muted, glow: pal.text, text: pal.muted, background: pal.doc };
+                let style = room::Style { line: pal.faint, dot: pal.text, glow: pal.text, text: pal.text, background: pal.doc };
                 let area = ui.max_rect().expand2(egui::vec2(12.0, 10.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
                 room_closed = room::show(&mut child, &mut room_view, speakers, levels, title, &style);
