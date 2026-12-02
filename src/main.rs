@@ -486,40 +486,35 @@ fn install_crash_log() {
     }));
 }
 
-/// How far the window buttons move into the top bar's row when the sidebar is hidden.
-const LIGHTS_DX: f64 = 6.0;
-const LIGHTS_DY: f64 = 17.0;
-
-/// Moves the window buttons by (dx, dy) points from where macOS puts them (0, 0 = back home),
-/// so they can sit inside the floating sidebar card.
+/// Puts the window buttons so the close button's centre sits at (x, y) points from the window's
+/// top-left corner, keeping their own spacing. Works from where they are now (not where they were
+/// first seen), so it's right whatever macOS did to them before.
 #[cfg(target_os = "macos")]
-fn offset_window_buttons(frame: &eframe::Frame, dx: f64, dy: f64) {
+fn place_window_buttons(frame: &eframe::Frame, x: f64, y: f64) {
     use objc2_app_kit::{NSView, NSWindowButton};
     use objc2_foundation::NSPoint;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    static HOME: std::sync::Mutex<Option<[(f64, f64); 3]>> = std::sync::Mutex::new(None);
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
     // SAFETY: AppKit hands out a valid NSView for the window we're drawing, on the main thread.
     let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
     let Some(window) = view.window() else { return };
-    let kinds = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton];
-    let mut home = HOME.lock().unwrap_or_else(|e| e.into_inner());
-    if home.is_none() {
-        let mut v = [(0.0, 0.0); 3];
-        for (i, k) in kinds.iter().enumerate() {
-            if let Some(b) = window.standardWindowButton(*k) {
-                let f = b.frame();
-                v[i] = (f.origin.x, f.origin.y);
-            }
-        }
-        *home = Some(v);
+    let Some(content) = window.contentView() else { return };
+    let height = content.frame().size.height;
+    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else { return };
+    let Some(sv) = (unsafe { close.superview() }) else { return };
+    let f = close.frame();
+    let now = NSPoint::new(f.origin.x + f.size.width / 2.0, f.origin.y + f.size.height / 2.0);
+    // Window coordinates run up from the bottom-left; convert the target into the buttons' own view.
+    let want = sv.convertPoint_fromView(NSPoint::new(x, height - y), None);
+    let (dx, dy) = (want.x - now.x, want.y - now.y);
+    if dx.abs() < 0.25 && dy.abs() < 0.25 {
+        return;
     }
-    let Some(v) = *home else { return };
-    for (i, k) in kinds.iter().enumerate() {
-        if let Some(b) = window.standardWindowButton(*k) {
-            // The title bar's coordinates run upward, so moving down is a smaller y.
-            b.setFrameOrigin(NSPoint::new(v[i].0 + dx, v[i].1 - dy));
+    for k in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(b) = window.standardWindowButton(k) {
+            let o = b.frame().origin;
+            b.setFrameOrigin(NSPoint::new(o.x + dx, o.y + dy));
         }
     }
 }
@@ -1898,8 +1893,8 @@ struct App {
     /// Window buttons hidden (hover mode, sidebar away), and whether they are now.
     want_lights_hidden: bool,
     lights_hidden: bool,
-    /// Where the window buttons were moved to (points from their home).
-    lights_offset: (f64, f64),
+    /// The top bar's vertical middle (points from the window top), where the window buttons line up.
+    toolbar_mid: f32,
     /// When another list was opened, for the list's fade-in.
     switched_at: Instant,
     shown_list: u64,
@@ -2024,7 +2019,7 @@ impl App {
             side_open: false,
             want_lights_hidden: false,
             lights_hidden: false,
-            lights_offset: (0.0, 0.0),
+            toolbar_mid: 33.0,
             switched_at: Instant::now(),
             shown_list: 0,
             art: ArtView::default(),
@@ -5107,13 +5102,15 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "macos")]
         {
-            // With the sidebar hidden, the window buttons sit in the top bar's row, centred on it.
+            // The window buttons' place: in the top bar's row (centred on it) when the sidebar is
+            // hidden, otherwise where macOS normally puts them. Re-applied every frame, since macOS
+            // lays them out again on resize and focus changes.
             let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            let want = if self.settings.sidebar_hover && !fullscreen && !self.show_lyrics { (LIGHTS_DX, LIGHTS_DY) } else { (0.0, 0.0) };
-            // macOS lays them out again on resize; keep them where they belong.
-            if want != self.lights_offset || want != (0.0, 0.0) {
-                offset_window_buttons(_frame, want.0, want.1);
-                self.lights_offset = want;
+            if !fullscreen {
+                // The top bar's middle is in app points; the interface-size setting scales them to window points.
+                let zoom = ctx.zoom_factor();
+                let (x, y) = if self.settings.sidebar_hover && !self.show_lyrics { (21.5, self.toolbar_mid * zoom) } else { (15.5, 16.0) };
+                place_window_buttons(_frame, x, y as f64);
             }
         }
 
@@ -5157,6 +5154,7 @@ impl eframe::App for App {
         let mut room_closed = false;
         let mut list_rect = egui::Rect::NOTHING;
         let mut toggle_insp = false;
+        let mut toolbar_mid_now: Option<f32> = None;
         let mut open_settings_tb = false;
         let inspector_on = self.inspector_open;
         let mut play_now: Option<PathBuf> = None;
@@ -5290,6 +5288,7 @@ impl eframe::App for App {
                 let filtering = tab.bpm_lo > 0.0 || tab.bpm_hi > 0.0 || tab.key_pick.is_some() || tab.star_only || tab.min_rating > 0 || !tab.tag_filter.is_empty() || tab.speed != 0.0 || !tab.search.is_empty();
                 let search_w = (ui.available_width() - if filtering { 700.0 } else { 560.0 }).clamp(120.0, 260.0);
                 search_field(ui, &pal, &mut tab.search, focus_search, search_w);
+                toolbar_mid_now = Some(ui.min_rect().center().y);
                 ui.add_space(6.0);
                 let mut any_active = false;
 
@@ -5963,6 +5962,9 @@ impl eframe::App for App {
 
         if toggle_insp {
             self.inspector_open = !self.inspector_open;
+        }
+        if let Some(m) = toolbar_mid_now {
+            self.toolbar_mid = m;
         }
         if open_settings_tb {
             self.show_settings = true;
