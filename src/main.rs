@@ -41,7 +41,12 @@ use unicode_normalization::UnicodeNormalization;
 const APP_NAME: &str = "Otodori";
 const SPLASH_SIZE: [f32; 2] = [580.0, 340.0];
 /// Inner padding at a cell's text edge, so neighbouring columns never touch.
-const CELL_PAD: f32 = 10.0;
+/// The spacing scale: every gap in the main window is one of these (a 4-pt grid).
+const S1: f32 = 4.0;
+const S2: f32 = 8.0;
+const S3: f32 = 12.0;
+const S4: f32 = 16.0;
+const CELL_PAD: f32 = S3 - 2.0;
 /// Track rows: room for a line of text with air above and below, as music apps space them.
 const ROW_H: f32 = 32.0;
 const HEADER_H: f32 = 32.0;
@@ -4591,7 +4596,9 @@ impl App {
         // Slides in and out; stays put (and keeps its width) while the selection changes.
         egui::Panel::right("inspector")
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: 18, right: 18, top: 18, bottom: 14 }))
+            // The cover's top lines up with the toolbar's (window margin + card padding); sides and
+            // bottom on the same scale.
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: S4 as i8, right: (S4 - S2) as i8, top: S3 as i8, bottom: S4 as i8 }))
             .resizable(true)
             .default_size(320.0)
             .size_range(280.0..=520.0)
@@ -5330,6 +5337,17 @@ impl eframe::App for App {
         // Now Playing slides up over the list and back down; once it covers the window, only it is drawn.
         let np_t = ctx.animate_bool_with_time(egui::Id::unique("np-open"), self.show_lyrics && self.player.track.is_some(), 0.38);
         if np_t >= 1.0 && self.show_lyrics && self.player.track.is_some() {
+            // Full screen for the music: the window buttons hide, and come back while the pointer
+            // is at the top of the window (so the window can still be closed or moved).
+            #[cfg(target_os = "macos")]
+            {
+                let near_top = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y - ctx.content_rect().top() < 44.0);
+                let hide = !near_top;
+                if hide != self.lights_hidden {
+                    set_window_buttons_hidden(_frame, hide);
+                    self.lights_hidden = hide;
+                }
+            }
             self.now_playing(ui, 1.0);
             return;
         }
@@ -5375,7 +5393,7 @@ impl eframe::App for App {
         let mut click: Option<(u64, usize)> = None;
         // The list sits on a rounded card: beside the sidebar when it's pinned, inset from every
         // edge when the sidebar floats.
-        let card_left = if self.settings.sidebar_hover { 8 } else { 0 };
+        let card_left = if self.settings.sidebar_hover { S2 as i8 } else { 0 };
 
         // The 3D spatial view of the selected (or playing) song.
         // Opened later in this frame (by the details panel) means no data yet; that's not a reason to close it.
@@ -5409,7 +5427,7 @@ impl eframe::App for App {
         let mut play_now: Option<PathBuf> = None;
         let player_on = self.player.track.is_some();
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: card_left, right: 8, top: 8, bottom: 8 }))
+            .frame(egui::Frame::new().fill(pal.chrome).inner_margin(egui::Margin { left: card_left, right: S2 as i8, top: S2 as i8, bottom: S2 as i8 }))
             .show(ui, |ui| {
         let card = ui.max_rect();
         self.inspector(ui, &pal, &mut action);
@@ -5423,11 +5441,11 @@ impl eframe::App for App {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 0 }))
+            .frame(egui::Frame::new().fill(pal.doc).inner_margin(egui::Margin { left: S3 as i8, right: S3 as i8, top: S3 as i8, bottom: 0 }))
             .show(ui, |ui| {
-            list_rect = ui.max_rect().expand2(egui::vec2(12.0, 0.0));
+            list_rect = ui.max_rect().expand2(egui::vec2(S3, 0.0));
             // The strip above the list is the title bar: drag moves the window, double-click zooms.
-            let band = egui::Rect::from_min_max(ui.max_rect().min - egui::vec2(12.0, 10.0), egui::pos2(ui.max_rect().right() + 12.0, ui.max_rect().top() + 34.0));
+            let band = egui::Rect::from_min_max(ui.max_rect().min - egui::vec2(S3, S3), egui::pos2(ui.max_rect().right() + S3, ui.max_rect().top() + 34.0));
             let strip = ui.interact(band, egui::Id::unique("toolbar-drag"), egui::Sense::click_and_drag());
             if strip.drag_started() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -5522,9 +5540,10 @@ impl eframe::App for App {
                 }
             };
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // Line the search box up with the table's text, not the row edge.
-                ui.add_space(CELL_PAD - 6.0);
+                // Controls in a group sit S2 apart; groups (sidebar · search · filters) S4 apart.
+                ui.spacing_mut().item_spacing.x = S2;
+                // The first control lines up with the table's text, not the row edge.
+                ui.add_space((CELL_PAD - S2).max(0.0));
                 if hover_mode && cfg!(target_os = "macos") && !ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
                     // Clear the window buttons, then leave the gap macOS puts between them, doubled.
                     let clear = lights.right as f32 + 2.0 * lights.gap as f32;
@@ -5533,13 +5552,12 @@ impl eframe::App for App {
                 if side_toggle(ui, &pal, !hover_mode).on_hover_text(if hover_mode { tr("Keep the sidebar open") } else { tr("Hide the sidebar") }).clicked() {
                     settings.sidebar_hover = !settings.sidebar_hover;
                 }
-                ui.add_space(2.0);
                 // The search box gives up width before the filters start to crowd.
                 let filtering = tab.bpm_lo > 0.0 || tab.bpm_hi > 0.0 || tab.key_pick.is_some() || tab.star_only || tab.min_rating > 0 || !tab.tag_filter.is_empty() || tab.speed != 0.0 || !tab.search.is_empty();
                 let search_w = (ui.available_width() - if filtering { 700.0 } else { 560.0 }).clamp(120.0, 260.0);
                 search_field(ui, &pal, &mut tab.search, focus_search, search_w);
                 toolbar_mid_now = Some(ui.min_rect().center().y);
-                ui.add_space(6.0);
+                ui.add_space(S4 - S2);
                 let mut any_active = false;
 
                 // BPM: one tempo or a range
@@ -5762,7 +5780,7 @@ impl eframe::App for App {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = S1;
                     if gear_button(ui).on_hover_text(tr("Settings")).clicked() {
                         open_settings_tb = true;
                     }
@@ -7370,6 +7388,9 @@ fn row_menu(
     settings: &Settings,
     action: &mut Option<Action>,
 ) {
+    // Five short groups, the rarer actions in submenus, so the menu stays well inside the window:
+    // listen · find · organise · fix · file.
+    let done = if let State::Done(a) = &row.state { Some(a) } else { None };
     if !matches!(row.state, State::Failed(_)) {
         if ui.button(tr("Play")).clicked() {
             pick(ui, action, Action::Play(row.path.clone()));
@@ -7383,17 +7404,9 @@ fn row_menu(
         if ui.button(tr("Shuffle this list")).clicked() {
             pick(ui, action, Action::ShuffleList);
         }
-        if let State::Done(a) = &row.state {
-            if !a.artist.is_empty() && ui.button(trf("Show {name}", &[("name", &a.artist)])).clicked() {
-                pick(ui, action, Action::Search(a.artist.clone()));
-            }
-            if !a.album.is_empty() && ui.button(trf("Show {name}", &[("name", &a.album)])).clicked() {
-                pick(ui, action, Action::Search(a.album.clone()));
-            }
-        }
         ui.separator();
     }
-    if let (State::Done(a), Some(e)) = (&row.state, &item.eff) {
+    if done.is_some() && item.eff.is_some() {
         if reference == Some(row.uid) {
             if ui.button(tr("Stop mixing")).clicked() {
                 pick(ui, action, Action::SetReference(None));
@@ -7401,28 +7414,19 @@ fn row_menu(
         } else if ui.button(tr("Find compatible tracks")).clicked() {
             pick(ui, action, Action::SetReference(Some(row.uid)));
         }
+    }
+    if let Some(a) = done.filter(|a| !a.artist.is_empty() || !a.album.is_empty()) {
+        ui.menu_button(tr("Show"), |ui| {
+            for name in [&a.artist, &a.album] {
+                if !name.is_empty() && ui.button(name.as_str()).clicked() {
+                    pick(ui, action, Action::Search(name.clone()));
+                }
+            }
+        });
+    }
+    if done.is_some() {
         ui.separator();
-        let key = settings.key_name(e.tonic, e.minor);
-        let wheel = settings.wheel(e.tonic, e.minor);
-        if ui.button(tr("Copy BPM & key")).clicked() {
-            ui.ctx().copy_text(format!("{:.1} BPM  {key}  {wheel}", e.bpm));
-            ui.close();
-        }
-        if ui.button(tr("Copy details")).clicked() {
-            ui.ctx().copy_text(format!(
-                "{:.1}\t{key}\t{wheel}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                e.bpm, fmt_duration(a.duration), a.tier, a.quality, a.title, a.artist, a.album, row.name
-            ));
-            ui.close();
-        }
     }
-    if let State::Failed(e) = &row.state {
-        if ui.button(tr("Copy error")).clicked() {
-            ui.ctx().copy_text(e.clone());
-            ui.close();
-        }
-    }
-    ui.separator();
     if ui.button(if item.user.star { tr("Unstar") } else { tr("Star") }).clicked() {
         pick(ui, action, Action::ToggleStar(row.path.clone()));
     }
@@ -7442,16 +7446,6 @@ fn row_menu(
     if ui.button(tr("Edit tags…")).clicked() {
         pick(ui, action, Action::EditTags(row.path.clone()));
     }
-    if let Some(e) = &item.eff {
-        ui.separator();
-        if ui.button(format!("BPM ×2  ({:.1})", e.bpm * 2.0)).clicked() {
-            pick(ui, action, Action::ScaleBpm(row.uid, 2.0));
-        }
-        if ui.button(format!("BPM ÷2  ({:.1})", e.bpm / 2.0)).clicked() {
-            pick(ui, action, Action::ScaleBpm(row.uid, 0.5));
-        }
-    }
-    ui.separator();
     // Moving only makes sense out of a playlist; elsewhere a track is just added.
     let options: &[(&str, bool)] = if *kind == Kind::Playlist { &[(tr("Add to playlist"), false), (tr("Move to playlist"), true)] } else { &[(tr("Add to playlist"), false)] };
     for &(label, remove) in options {
@@ -7472,27 +7466,60 @@ fn row_menu(
         });
     }
     ui.separator();
-    if ui.button(tr(REVEAL_LABEL)).clicked() {
-        reveal(&row.path);
-        ui.close();
-    }
-    if ui.button(tr("Copy file path")).clicked() {
-        ui.ctx().copy_text(row.path.display().to_string());
-        ui.close();
+    ui.menu_button(tr("Copy"), |ui| {
+        if let (Some(a), Some(e)) = (done, &item.eff) {
+            let key = settings.key_name(e.tonic, e.minor);
+            let wheel = settings.wheel(e.tonic, e.minor);
+            if ui.button(tr("BPM & key")).clicked() {
+                ui.ctx().copy_text(format!("{:.1} BPM  {key}  {wheel}", e.bpm));
+                ui.close();
+            }
+            if ui.button(tr("Details")).clicked() {
+                ui.ctx().copy_text(format!(
+                    "{:.1}\t{key}\t{wheel}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    e.bpm, fmt_duration(a.duration), a.tier, a.quality, a.title, a.artist, a.album, row.name
+                ));
+                ui.close();
+            }
+        }
+        if let State::Failed(err) = &row.state {
+            if ui.button(tr("Error")).clicked() {
+                ui.ctx().copy_text(err.clone());
+                ui.close();
+            }
+        }
+        if ui.button(tr("File path")).clicked() {
+            ui.ctx().copy_text(row.path.display().to_string());
+            ui.close();
+        }
+    });
+    if let Some(e) = &item.eff {
+        ui.menu_button(tr("Tempo"), |ui| {
+            if ui.button(format!("×2  ({:.1})", e.bpm * 2.0)).clicked() {
+                pick(ui, action, Action::ScaleBpm(row.uid, 2.0));
+            }
+            if ui.button(format!("÷2  ({:.1})", e.bpm / 2.0)).clicked() {
+                pick(ui, action, Action::ScaleBpm(row.uid, 0.5));
+            }
+        });
     }
     if !matches!(row.state, State::Pending) && ui.button(tr("Re-analyze")).clicked() {
         pick(ui, action, Action::Reanalyze(row.uid));
     }
     ui.separator();
+    if ui.button(tr(REVEAL_LABEL)).clicked() {
+        reveal(&row.path);
+        ui.close();
+    }
     let remove = match kind {
         Kind::Playlist => tr("Remove from playlist"),
-        Kind::Folder(_) => tr("Hide until the folder is rescanned"),
+        Kind::Folder(_) => tr("Hide from this folder"),
         _ => tr("Remove from Otodori"),
     };
     if ui.button(remove).clicked() {
         pick(ui, action, Action::Remove(row.uid));
     }
-    if any_errors && ui.button(tr("Remove failed tracks")).clicked() {
+    if any_errors && matches!(row.state, State::Failed(_)) && ui.button(tr("Remove failed tracks")).clicked() {
         pick(ui, action, Action::RemoveErrors);
     }
 }
