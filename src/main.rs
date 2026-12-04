@@ -1061,6 +1061,8 @@ struct Settings {
     np_ambient: bool,
     /// Seconds idle before Now Playing goes to its quiet lyrics-only mode (0 = never).
     chill_after: f32,
+    /// Track list rows alternate a shade apart (true) or are all the same (false).
+    striped_rows: bool,
     side_folders: bool,
     side_playlists: bool,
     side_smart: bool,
@@ -1103,6 +1105,7 @@ impl Default for Settings {
             mb_token: String::new(),
             np_ambient: true,
             chill_after: 45.0,
+            striped_rows: true,
             side_folders: true,
             side_playlists: true,
             side_smart: true,
@@ -3819,6 +3822,10 @@ impl App {
                                 segmented(ui, &pal, &mut s.np_ambient, &[(true, tr("From cover")), (false, tr("App"))]);
                             });
                             rule(ui, &pal);
+                            setting_row(ui, &pal, tr("Row stripes"), tr("Shade every other row in the track list, or keep all rows the same"), |ui| {
+                                segmented(ui, &pal, &mut s.striped_rows, &[(true, tr("Striped")), (false, tr("Plain"))]);
+                            });
+                            rule(ui, &pal);
                             setting_row(ui, &pal, tr("Chill mode"), tr("When you leave it playing, only the lyrics stay on screen"), |ui| {
                                 let mut secs = s.chill_after as u32;
                                 egui::ComboBox::from_id_salt("chill-after")
@@ -6048,7 +6055,7 @@ impl eframe::App for App {
             let bucket = (avail / 160.0).round() as u32;
             let mut table = TableBuilder::new(ui)
                 .id_salt(("tracks", salt, 2u8, bucket))
-                .striped(true)
+                .striped(settings_ro.striped_rows)
                 .resizable(true)
                 .sense(egui::Sense::click_and_drag())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
