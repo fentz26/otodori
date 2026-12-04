@@ -41,7 +41,10 @@ use unicode_normalization::UnicodeNormalization;
 const APP_NAME: &str = "Otodori";
 const SPLASH_SIZE: [f32; 2] = [580.0, 340.0];
 /// Inner padding at a cell's text edge, so neighbouring columns never touch.
-const CELL_PAD: f32 = 8.0;
+const CELL_PAD: f32 = 10.0;
+/// Track rows: room for a line of text with air above and below, as music apps space them.
+const ROW_H: f32 = 32.0;
+const HEADER_H: f32 = 32.0;
 const MAIN_SIZE: [f32; 2] = [1240.0, 680.0];
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 /// The mark alone (white, no background), tinted to the text colour where it's shown.
@@ -1254,28 +1257,28 @@ enum Col {
 const COLS: [(Col, &str, &str, bool, f32); 29] = [
     (Col::Title, "Title", "title", true, 280.0),
     (Col::Artist, "Artist", "artist", true, 180.0),
-    (Col::Bpm, "BPM", "bpm", true, 64.0),
+    (Col::Bpm, "BPM", "bpm", true, 62.0),
     (Col::Key, "Key", "key", true, 52.0),
-    (Col::Camelot, "Camelot", "camelot", true, 70.0),
+    (Col::Camelot, "Camelot", "camelot", true, 72.0),
     (Col::Shift, "Tempo Δ", "", true, 80.0),
     (Col::KeyAt, "Match", "", true, 130.0),
-    (Col::Length, "Length", "length", true, 60.0),
+    (Col::Length, "Length", "length", true, 64.0),
     (Col::Quality, "Quality", "quality", true, 120.0),
     (Col::Star, "★", "star", false, 26.0),
     (Col::Rating, "Rating", "rating", false, 84.0),
     (Col::Tags, "Tags", "tags", false, 180.0),
     (Col::Album, "Album", "album", false, 160.0),
     (Col::Genre, "Genre", "genre", false, 120.0),
-    (Col::Year, "Year", "year", false, 52.0),
+    (Col::Year, "Year", "year", false, 56.0),
     (Col::Format, "Format", "format", false, 280.0),
-    (Col::Codec, "Codec", "codec", false, 90.0),
-    (Col::Rate, "Sample rate", "rate", false, 90.0),
-    (Col::Bits, "Bit depth", "bits", false, 70.0),
+    (Col::Codec, "Codec", "codec", false, 76.0),
+    (Col::Rate, "Sample rate", "rate", false, 96.0),
+    (Col::Bits, "Bit depth", "bits", false, 80.0),
     (Col::Channels, "Channels", "channels", false, 120.0),
-    (Col::Bitrate, "Bitrate", "bitrate", false, 90.0),
+    (Col::Bitrate, "Bitrate", "bitrate", false, 88.0),
     (Col::Size, "Size", "size", false, 80.0),
     (Col::Folder, "Folder", "folder", false, 180.0),
-    (Col::Modified, "Modified", "modified", false, 90.0),
+    (Col::Modified, "Modified", "modified", false, 96.0),
     (Col::File, "File", "file", false, 240.0),
     (Col::Path, "Path", "path", false, 360.0),
     (Col::Lufs, "LUFS", "lufs", false, 64.0),
@@ -1283,9 +1286,34 @@ const COLS: [(Col, &str, &str, bool, f32); 29] = [
     (Col::Spectrum, "Spectrum", "spectrum", false, 110.0),
 ];
 
+/// How much of the spare width a column takes when the window is wider than the columns need:
+/// names and paths grow, numbers keep their size.
+fn flex_weight(col: Col) -> f32 {
+    match col {
+        Col::Title => 3.0,
+        Col::Artist | Col::Album | Col::File => 2.0,
+        Col::Path | Col::Folder | Col::Format | Col::Tags => 1.5,
+        Col::Genre | Col::Channels | Col::KeyAt => 1.0,
+        _ => 0.0,
+    }
+}
+
 /// Numbers read best right-aligned, as their header is.
 fn right_aligned(col: Col) -> bool {
     matches!(col, Col::Bpm | Col::Length | Col::Size | Col::Bitrate | Col::Year | Col::Shift | Col::Rate | Col::Lufs | Col::Peak)
+}
+
+/// Lays a cell's content out inside the cell with the same padding on both sides, aligned the
+/// way the column reads (numbers right, everything else left), so neighbours never touch.
+fn padded<R>(ui: &mut egui::Ui, col: Col, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let r = ui.max_rect();
+    let inner = egui::Rect::from_x_y_ranges((r.left() + CELL_PAD)..=(r.right() - CELL_PAD).max(r.left() + CELL_PAD + 1.0), r.y_range());
+    let layout = if right_aligned(col) { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(layout));
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    let out = add(&mut child);
+    ui.advance_cursor_after_rect(r);
+    out
 }
 
 fn header_name(col: Col, settings: &Settings) -> &'static str {
@@ -5990,7 +6018,7 @@ impl eframe::App for App {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
             // One continuous header strip that fades into the list (no hard line under it).
-            let strip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 30.0));
+            let strip = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), HEADER_H));
             ui.painter().rect_filled(strip, 0.0, pal.well);
             {
                 let fade = egui::Rect::from_min_size(strip.left_bottom(), egui::vec2(strip.width(), 10.0));
@@ -6007,9 +6035,20 @@ impl eframe::App for App {
             // Selected rows keep full-strength text; hover is a lighter wash than selection.
             ui.visuals_mut().selection.stroke.color = pal.text;
             ui.visuals_mut().widgets.hovered.bg_fill = pal.hover;
+            // Every other row a shade apart, so a row can be followed across a wide table.
+            ui.visuals_mut().faint_bg_color = if pal.dark { Color32::from_white_alpha(4) } else { Color32::from_black_alpha(5) };
+            // Columns start at their content width; spare room goes to names and paths. Refitted
+            // when the window changes size noticeably (a user's drag holds until then).
+            let gap = ui.spacing().item_spacing.x;
+            let avail = ui.available_width();
+            let need: f32 = cols.iter().map(|c| c.1).sum::<f32>() + gap * cols.len().saturating_sub(1) as f32;
+            let spare = (avail - need).max(0.0);
+            let weights: f32 = cols.iter().map(|c| flex_weight(c.0)).sum();
+            let widths: Vec<f32> = cols.iter().map(|c| if weights > 0.0 { c.1 + spare * flex_weight(c.0) / weights } else { c.1 }).collect();
+            let bucket = (avail / 160.0).round() as u32;
             let mut table = TableBuilder::new(ui)
-                .id_salt(("tracks", salt))
-                .striped(false)
+                .id_salt(("tracks", salt, 2u8, bucket))
+                .striped(true)
                 .resizable(true)
                 .sense(egui::Sense::click_and_drag())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
@@ -6022,27 +6061,19 @@ impl eframe::App for App {
                 } else if c.0 == Col::Star {
                     Column::exact(c.1)
                 } else {
-                    Column::initial(c.1).at_least(36.0).clip(true)
+                    Column::initial(widths[i].round()).at_least(36.0).clip(true)
                 });
             }
             table
-                .header(30.0, |mut header| {
+                .header(HEADER_H, |mut header| {
                     let last = cols.len().saturating_sub(1);
                     for (ci, (col, _)) in cols.iter().enumerate() {
                         let (rect, _) = header.col(|ui| {
                             if ci < last {
                                 let r = ui.max_rect();
-                                ui.painter().vline(r.right() + 3.5, r.y_range().shrink(7.0), egui::Stroke::new(1.0, pal.hair));
+                                ui.painter().vline(r.right() + gap / 2.0, r.y_range().shrink(9.0), egui::Stroke::new(1.0, pal.hair));
                             }
-                            if right_aligned(*col) {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.add_space(CELL_PAD);
-                                    header_label(ui, *col, sort, settings_ro, &pal, &visible_cols, drag_col, &mut sort_click)
-                                });
-                                return;
-                            }
-                            ui.add_space(CELL_PAD);
-                            header_label(ui, *col, sort, settings_ro, &pal, &visible_cols, drag_col, &mut sort_click);
+                            padded(ui, *col, |ui| header_label(ui, *col, sort, settings_ro, &pal, &visible_cols, drag_col, &mut sort_click));
                         });
                         header_rects.push((*col, rect));
                     }
@@ -6050,7 +6081,7 @@ impl eframe::App for App {
                 .body(|body| {
                     // A footer row with the counts; with the player showing it's tall enough to scroll clear of it.
                     let footer_h = if player_on { 44.0 + 84.0 } else { 44.0 };
-                    let heights = std::iter::repeat_n(28.0, items.len()).chain(std::iter::once(footer_h));
+                    let heights = std::iter::repeat_n(ROW_H, items.len()).chain(std::iter::once(footer_h));
                     body.heterogeneous_rows(heights, |mut trow| {
                         if trow.index() >= items.len() {
                             trow.set_hovered(false);
@@ -6071,17 +6102,7 @@ impl eframe::App for App {
                         let mut clickable: Vec<egui::Response> = Vec::new();
                         for (col, _) in &cols {
                             trow.col(|ui| {
-                                let r = ui.max_rect();
-                                ui.painter().hline(r.x_range().expand(4.0), r.bottom() + 2.5, egui::Stroke::new(1.0, pal.hair));
-                                if right_aligned(*col) {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.add_space(CELL_PAD);
-                                        cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action)
-                                    });
-                                } else {
-                                    ui.add_space(CELL_PAD);
-                                    cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action)
-                                }
+                                padded(ui, *col, |ui| cell(ui, *col, row, item, shifted, settings_ro, &pal, &mut clickable, &mut action));
                             });
                         }
                         let resp = trow.response();
